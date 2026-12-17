@@ -1,0 +1,30 @@
+From f19b71d388399b80fb32fbbb3932e983343701a0 Mon Sep 17 00:00:00 2001
+From: Arpit Goel <arpit.goel_2@nxp.com>
+Date: Mon, 23 Nov 2026 23:01:16 +0530
+Subject: [PATCH] latu: change spi-max-freq
+
+change spi-max-freq
+
+Upstream-Status: Pending
+
+Signed-off-by: Arpit Goel <arpit.goel_2@nxp.com>
+---
+ dts/upstream/src/arm64/freescale/imx95-19x19-evk.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dts/upstream/src/arm64/freescale/imx95-19x19-evk.dts b/dts/upstream/src/arm64/freescale/imx95-19x19-evk.dts
+index 9f968feccef..1e633c1c3ff 100644
+--- a/dts/upstream/src/arm64/freescale/imx95-19x19-evk.dts
++++ b/dts/upstream/src/arm64/freescale/imx95-19x19-evk.dts
+@@ -275,7 +275,7 @@
+ 		reset-gpios = <&gpio5 11 GPIO_ACTIVE_LOW>;
+ 		#address-cells = <1>;
+ 		#size-cells = <1>;
+-		spi-max-frequency = <200000000>;
++		spi-max-frequency = <1000000>;
+ 		spi-tx-bus-width = <8>;
+ 		spi-rx-bus-width = <8>;
+ 	};
+-- 
+2.43.0
+

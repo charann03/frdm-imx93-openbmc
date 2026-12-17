@@ -1,0 +1,122 @@
+From 2135a9fb99e6c7b46388f556c9fc6fcec79b0a7e Mon Sep 17 00:00:00 2001
+From: Arpit Goel <arpit.goel_2@nxp.com>
+Date: Thu, 26 Nov 2026 21:09:08 +0530
+Subject: [PATCH] latu: fix ethernet bring-up for LATU-DCSM
+
+U-Boot reports "No ethernet found" on LATU-DCSM because the board DTS
+inherits the EVK ethernet description, which depends on hardware that is
+not present on LATU-DCSM:
+
+  - enetc_mdio_probe(): phy-supply = <&reg_aqr_en>, a regulator on the
+    PCAL6408 expander (LPI2C5 @0x21), fails with -EINVAL
+  - enetc_probe(): serdes-supply = <&reg_serdes_en> (same expander) fails
+  - netc_phy_rst("i2c5_io@21_2") cannot find the expander GPIO
+
+LATU-DCSM has a single RGMII RTL8211FD PHY on ENET1. LPI2C5 (BMC_I2C5) goes
+to the FPGA, and the PHY reset (RST_PHY_N) is driven by the FPGA.
+
+DTS: drop the 10G AQR PHY / ENETC port 2 / SerDes and AQR regulators, the
+PHY phy-supply and reset-gpios, and disable the EVK i2c5 expander.
+
+Board: skip the EVK expander based PHY reset and regulator sequencing in
+netc_init() on LATU-DCSM after the NETC MIX power domain is enabled.
+
+The DTS is shared by the sd and fspi UBOOT_CONFIGs
+(CONFIG_DEFAULT_DEVICE_TREE=imx95-19x19-evk-latu-dcsm).
+
+Upstream-Status: Pending
+
+Signed-off-by: Arpit Goel <arpit.goel_2@nxp.com>
+---
+ arch/arm/dts/imx95-19x19-evk-latu-dcsm.dts | 45 ++++++++++++++++++++++
+ board/nxp/imx95_evk/imx95_evk.c            | 14 +++++++
+ 2 files changed, 59 insertions(+)
+
+diff --git a/arch/arm/dts/imx95-19x19-evk-latu-dcsm.dts b/arch/arm/dts/imx95-19x19-evk-latu-dcsm.dts
+index c139c940bd8..49f4a2473bc 100644
+--- a/arch/arm/dts/imx95-19x19-evk-latu-dcsm.dts
++++ b/arch/arm/dts/imx95-19x19-evk-latu-dcsm.dts
+@@ -43,3 +43,48 @@
+ 		>;
+ 	};
+ };
++
++/*
++ * Ethernet: LATU-DCSM has a single RGMII PHY (RTL8211FD) on ENET1.
++ *
++ * The EVK additionally provides a 10G AQR PHY on ENETC port 2 and drives the
++ * PHY/SerDes supplies and the PHY reset from a PCAL6408 GPIO expander on
++ * LPI2C5 (0x21). None of that exists on LATU-DCSM: LPI2C5 goes to the FPGA
++ * (BMC_I2C5), and RST_PHY_N is driven by the FPGA. Keeping the EVK nodes makes
++ * enetc_mdio_probe() / enetc_probe() fail with -EINVAL (supply regulators on
++ * a non-existent expander), so U-Boot reports "No ethernet found".
++ */
++/ {
++	aliases {
++		/delete-property/ ethernet1;
++	};
++};
++
++&netc_emdio {
++	/delete-property/ phy-supply;
++	/delete-node/ ethernet-phy@8;
++
++	ethernet-phy@1 {
++		/delete-property/ reset-gpios;
++		/delete-property/ reset-assert-us;
++		/delete-property/ reset-deassert-us;
++	};
++};
++
++&enetc_port2 {
++	/delete-property/ phy-handle;
++	/delete-property/ phy-mode;
++	/delete-property/ serdes-supply;
++	/delete-property/ managed;
++	status = "disabled";
++};
++
++/delete-node/ &reg_aqr_en;
++/delete-node/ &reg_aqr_stby;
++/delete-node/ &reg_serdes_en;
++/delete-node/ &reg_serdes_stby;
++
++/* EVK expander on LPI2C5 is not populated on LATU-DCSM */
++&i2c5_pcal6408 {
++	status = "disabled";
++};
+diff --git a/board/nxp/imx95_evk/imx95_evk.c b/board/nxp/imx95_evk/imx95_evk.c
+index e81fb71c6cb..6e2f68eeee6 100644
+--- a/board/nxp/imx95_evk/imx95_evk.c
++++ b/board/nxp/imx95_evk/imx95_evk.c
+@@ -237,6 +237,12 @@ static void __maybe_unused netc_regulator_enable(const char *devname, bool enabl
+ 	}
+ }
+ 
++static bool __maybe_unused board_is_latu_dcsm(void)
++{
++	return ofnode_device_is_compatible(ofnode_root(),
++					   "fsl,imx95-19x19-latu-dcsm");
++}
++
+ void netc_init(void)
+ {
+ 	int ret;
+@@ -255,6 +261,14 @@ void netc_init(void)
+ 	netc_phy_rst("gpio@22_4", "ENET1_RST_B");
+ 	netc_phy_rst("gpio@22_5", "ENET2_RST_B");
+ #else
++	/*
++	 * LATU-DCSM: no GPIO expander, no AQR PHY and no SerDes supplies.
++	 * The RTL8211FD reset (RST_PHY_N) is owned by the FPGA, so there is
++	 * nothing to sequence here once NETC MIX is powered.
++	 */
++	if (board_is_latu_dcsm())
++		return;
++
+ 	netc_phy_rst("i2c5_io@21_2", "ENET1_RST_B");
+ 
+ 	/* Enable in SW count */
+-- 
+2.43.0
+

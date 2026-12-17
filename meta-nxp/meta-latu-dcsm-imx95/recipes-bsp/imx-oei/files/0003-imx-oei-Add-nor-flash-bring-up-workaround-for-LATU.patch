@@ -1,0 +1,74 @@
+From 1936c1dc4120c7f30a66c05376839b7d92b45435 Mon Sep 17 00:00:00 2001
+From: Arpit Goel <arpit.goel_2@nxp.com>
+Date: Mon, 23 Nov 2026 20:20:50 +0530
+Subject: [PATCH] imx-oei: Add nor-flash bring-up workaround for LATU
+
+Add nor-flash bring-up workaround for LATU
+
+Upstream-Status: Pending
+
+Signed-off-by: Arpit Goel <arpit.goel_2@nxp.com>
+---
+ devices/MIMX95/oei/soc_ddr.c | 10 +++++++---
+ oei/ddr/main.c               |  3 +++
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/devices/MIMX95/oei/soc_ddr.c b/devices/MIMX95/oei/soc_ddr.c
+index f93d516..cab4243 100644
+--- a/devices/MIMX95/oei/soc_ddr.c
++++ b/devices/MIMX95/oei/soc_ddr.c
+@@ -21,7 +21,7 @@ static uint32_t get_dev_offset(uint32_t *offset)
+     ret = Rom_Api_Query_Boot_Info(QUERY_IMG_OFF, &ctn_off);
+     if (ret != ROM_API_OKAY) { return ret; }
+ 
+-    /** third container offset */
++    // third container offset 
+     ctn_off += 2U * CONTAINER_HDR_ALIGNMENT;
+     readsize = Rom_Api_Read(ctn_off, CONTAINER_HDR_ALIGNMENT, phdr);
+     if (readsize != CONTAINER_HDR_ALIGNMENT)
+@@ -45,7 +45,7 @@ static uint32_t get_dev_offset(uint32_t *offset)
+             img_entry++;
+             if (img_end + QB_STATE_STORAGE_SIZE == img_entry->offset)
+             {
+-                /** hole detected */
++                // hole detected 
+                 (*offset) = ctn_off + img_end;
+                 return ROM_API_OKAY;
+             }
+@@ -71,10 +71,14 @@ uint32_t Get_Training_Data_Offset(uint32_t *offset)
+         case BT_DEV_TYPE_MMC:
+                 (*offset) = 0U;
+                 break;
+-            [[fallthrough]];
+         case BT_DEV_TYPE_SD:
+         case BT_DEV_TYPE_FLEXSPINOR:
+             ret = get_dev_offset(offset);
++            if (ret != ROM_API_OKAY)
++            {
++                (*offset) = 0U;
++                ret = ROM_API_OKAY;
++            }
+             break;
+         case BT_DEV_TYPE_NAND:
+         case BT_DEV_TYPE_SPI_NOR:
+diff --git a/oei/ddr/main.c b/oei/ddr/main.c
+index 5eca010..36e6c41 100644
+--- a/oei/ddr/main.c
++++ b/oei/ddr/main.c
+@@ -102,10 +102,13 @@ int oei_main(uint32_t argc, uint32_t *argv)
+     ret = Ddr_Load_Training_Data(offset);
+     if (ret != ROM_API_OKAY)
+     {
++        printf("DDR OEI: Failed to load training data, offset=0x%x\n", offset);
+         return OEI_FAIL;
+     }
++    printf("DDR OEI: Training data loaded OK, offset=0x%x\n", offset);
+ 
+     ret = Ddrc_Init(&dram_timing, id);
++    printf("DDR OEI: Ddrc_Init done, ret=%d\n", ret);
+ 
+     Ddr_Post_Init();
+ 
+-- 
+2.43.0
+

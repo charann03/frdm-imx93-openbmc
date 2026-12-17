@@ -1,0 +1,30 @@
+From a79c07c95dbcf404da83d8d729b99a8bae425800 Mon Sep 17 00:00:00 2001
+From: Arpit Goel <arpit.goel_2@nxp.com>
+Date: Tue, 17 Nov 2026 21:47:28 +0530
+Subject: [PATCH] imx-oei: Add emmc bring-up workaround for LATU
+
+Add emmc bring-up workaround for LATU
+
+Upstream-Status: Pending
+
+Signed-off-by: Arpit Goel <arpit.goel_2@nxp.com>
+
+diff --git a/devices/MIMX95/oei/soc_ddr.c b/devices/MIMX95/oei/soc_ddr.c
+index 0d3bd21..f93d516 100644
+--- a/devices/MIMX95/oei/soc_ddr.c
++++ b/devices/MIMX95/oei/soc_ddr.c
+@@ -69,11 +69,8 @@ uint32_t Get_Training_Data_Offset(uint32_t *offset)
+     switch (boot_type)
+     {
+         case BT_DEV_TYPE_MMC:
+-            if (boot & 1U)
+-            {
+                 (*offset) = 0U;
+                 break;
+-            }
+             [[fallthrough]];
+         case BT_DEV_TYPE_SD:
+         case BT_DEV_TYPE_FLEXSPINOR:
+-- 
+2.43.0
+

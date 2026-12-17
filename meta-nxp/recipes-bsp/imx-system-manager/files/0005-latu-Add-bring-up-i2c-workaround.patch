@@ -1,0 +1,190 @@
+From 60f96b6cb763f69bc16e3cbcf208f2dbb131b62f Mon Sep 17 00:00:00 2001
+From: Arpit Goel <arpit.goel_2@nxp.com>
+Date: Tue, 17 Nov 2026 21:49:52 +0530
+Subject: [PATCH] latu: Add bring-up i2c workaround
+
+Add bring-up i2c workaround for latu
+
+Upstream-Status: Pending
+
+Signed-off-by: Arpit Goel <arpit.goel_2@nxp.com>
+---
+ boards/latu_dcsm/sm/brd_sm.c          | 12 ++++++
+ boards/latu_dcsm/sm/brd_sm_handlers.c | 61 +++++++++++++++++++++++++--
+ boards/latu_dcsm/sm/brd_sm_handlers.h | 15 +++++++
+ drivers/lpi2c/fsl_lpi2c.h             |  2 +-
+ 4 files changed, 85 insertions(+), 5 deletions(-)
+
+diff --git a/boards/latu_dcsm/sm/brd_sm.c b/boards/latu_dcsm/sm/brd_sm.c
+index 077fa06..0abb986 100755
+--- a/boards/latu_dcsm/sm/brd_sm.c
++++ b/boards/latu_dcsm/sm/brd_sm.c
+@@ -237,6 +237,9 @@ void BRD_SM_TimerTick(uint32_t msec)
+ {
+     /* Kick the dog */
+     BOARD_WdogRefresh();
++
++    /* Re-arm the PF09 interrupt if INTB has been released */
++    BRD_SM_Pf09IrqPoll();
+ }
+ 
+ /*--------------------------------------------------------------------------*/
+@@ -244,6 +247,15 @@ void BRD_SM_TimerTick(uint32_t msec)
+ /*--------------------------------------------------------------------------*/
+ int32_t BRD_SM_Custom(int32_t argc, const char * const argv[])
+ {
++    uint32_t cnt;
++    uint32_t pin;
++    bool masked;
++
++    /* Show PF09 INTB (GPIO1-12) state: count, masked, pin level */
++    BRD_SM_Pf09IrqInfo(&cnt, &masked, &pin);
++    printf("PF09 INTB: irqs=%u masked=%u pin=%u\n", cnt,
++        masked ? 1U : 0U, pin);
++
+     return SM_ERR_SUCCESS;
+ }
+ 
+diff --git a/boards/latu_dcsm/sm/brd_sm_handlers.c b/boards/latu_dcsm/sm/brd_sm_handlers.c
+index 42bb972..de5f2da 100755
+--- a/boards/latu_dcsm/sm/brd_sm_handlers.c
++++ b/boards/latu_dcsm/sm/brd_sm_handlers.c
+@@ -51,6 +51,9 @@
+ #define BOARD_PF5301_DEV_ADDR       0x2AU
+ #define BOARD_PF5302_DEV_ADDR       0x29U
+ 
++/* PF09 INTB is wired to GPIO1 pin 12 (SAI1_TXC) */
++#define BOARD_PF09_INT_PIN          12U
++
+ /* Local types */
+ 
+ /* Local variables */
+@@ -74,6 +77,12 @@ irq_prio_info_t g_brdIrqPrioInfo[BOARD_NUM_IRQ_PRIO_IDX] =
+ 
+ uint32_t g_pmicFaultFlags = 0U;
+ 
++/* Number of PF09 interrupts serviced (debug, see BRD_SM_Custom) */
++volatile uint32_t g_pf09IrqCnt = 0U;
++
++/* True while the PF09 interrupt is masked, waiting for INTB to go high */
++static volatile bool s_pf09IrqMasked = false;
++
+ /* Local functions */
+ 
+ static void BRD_SM_Pf09Handler(void);
+@@ -224,9 +233,9 @@ int32_t BRD_SM_SerialDevicesInit(void)
+ 	    };
+ 
+ 	    /* Init GPIO1-12 */
+-	    RGPIO_PinInit(GPIO1, 12U, &gpioConfig);
+-	    RGPIO_SetPinInterruptConfig(GPIO1, 12U, kRGPIO_InterruptOutput0,
+-			    kRGPIO_InterruptLogicZero);
++	    RGPIO_PinInit(GPIO1, BOARD_PF09_INT_PIN, &gpioConfig);
++	    RGPIO_SetPinInterruptConfig(GPIO1, BOARD_PF09_INT_PIN,
++			    kRGPIO_InterruptOutput0, kRGPIO_InterruptLogicZero);
+     }
+ 
+     /* Return status */
+@@ -243,15 +252,59 @@ void GPIO1_0_IRQHandler(void)
+     /* Get GPIO status */
+     flags = RGPIO_GetPinsInterruptFlags(GPIO1, kRGPIO_InterruptOutput0);
+ 
++    /*
++     * The PF09 INTB interrupt is level sensitive (logic zero). Mask it
++     * while it is serviced so a line that stays low (or floats low) cannot
++     * re-enter this handler and starve SysTick, which kicks the SM WDOG.
++     * It is re-armed from BRD_SM_Pf09IrqPoll() once INTB is high again.
++     */
++    RGPIO_SetPinInterruptConfig(GPIO1, BOARD_PF09_INT_PIN,
++        kRGPIO_InterruptOutput0, kRGPIO_InterruptOrDMADisabled);
++
+     /* Clear GPIO interrupts */
+     RGPIO_ClearPinsInterruptFlags(GPIO1, kRGPIO_InterruptOutput0, flags);
+-    
++
++    s_pf09IrqMasked = true;
++    g_pf09IrqCnt++;
++
++    /* Kick the dog, the PF09 accesses below are blocking I2C transfers */
++    BOARD_WdogRefresh();
++
+     BRD_SM_Pf09Handler();
+ 
++    BOARD_WdogRefresh();
++
+     /* Adjust dynamic IRQ priority */
+     (void) DEV_SM_IrqPrioUpdate();
+ }
+ 
++/*--------------------------------------------------------------------------*/
++/* Re-arm PF09 interrupt once INTB is released (called from the SM tick)    */
++/*--------------------------------------------------------------------------*/
++void BRD_SM_Pf09IrqPoll(void)
++{
++    if (s_pf09IrqMasked
++        && (RGPIO_PinRead(GPIO1, BOARD_PF09_INT_PIN) != 0U))
++    {
++        /* Drop anything latched while masked, then re-enable */
++        RGPIO_ClearPinsInterruptFlags(GPIO1, kRGPIO_InterruptOutput0,
++            (1UL << BOARD_PF09_INT_PIN));
++        RGPIO_SetPinInterruptConfig(GPIO1, BOARD_PF09_INT_PIN,
++            kRGPIO_InterruptOutput0, kRGPIO_InterruptLogicZero);
++        s_pf09IrqMasked = false;
++    }
++}
++
++/*--------------------------------------------------------------------------*/
++/* Get PF09 interrupt debug info                                            */
++/*--------------------------------------------------------------------------*/
++void BRD_SM_Pf09IrqInfo(uint32_t *cnt, bool *masked, uint32_t *pin)
++{
++    *cnt = g_pf09IrqCnt;
++    *masked = s_pf09IrqMasked;
++    *pin = RGPIO_PinRead(GPIO1, BOARD_PF09_INT_PIN);
++}
++
+ /*==========================================================================*/
+ 
+ /*--------------------------------------------------------------------------*/
+diff --git a/boards/latu_dcsm/sm/brd_sm_handlers.h b/boards/latu_dcsm/sm/brd_sm_handlers.h
+index 2f590bf..2033751 100755
+--- a/boards/latu_dcsm/sm/brd_sm_handlers.h
++++ b/boards/latu_dcsm/sm/brd_sm_handlers.h
+@@ -96,6 +96,21 @@ int32_t BRD_SM_SerialDevicesInit(void);
+  */
+ void GPIO1_0_IRQHandler(void);
+ 
++/*!
++ * Re-arm the PF09 INTB interrupt once the line is released. Call from the
++ * SM timer tick.
++ */
++void BRD_SM_Pf09IrqPoll(void);
++
++/*!
++ * Get PF09 interrupt debug info.
++ *
++ * @param[out] cnt     Number of PF09 interrupts serviced
++ * @param[out] masked  True if the interrupt is masked waiting for INTB high
++ * @param[out] pin     Current level of INTB (GPIO1 pin 12)
++ */
++void BRD_SM_Pf09IrqInfo(uint32_t *cnt, bool *masked, uint32_t *pin);
++
+ /** @} */
+ 
+ #endif /* BRD_SM_HANDLERS_H */
+diff --git a/drivers/lpi2c/fsl_lpi2c.h b/drivers/lpi2c/fsl_lpi2c.h
+index 0e97b7f..c749a82 100755
+--- a/drivers/lpi2c/fsl_lpi2c.h
++++ b/drivers/lpi2c/fsl_lpi2c.h
+@@ -29,7 +29,7 @@
+ 
+ /*! @brief Retry times for waiting flag. */
+ #ifndef I2C_RETRY_TIMES
+-#define I2C_RETRY_TIMES 0U /* Define to zero means keep waiting until the flag is assert/deassert. */
++#define I2C_RETRY_TIMES 10000U /* Define to zero means keep waiting until the flag is assert/deassert. */
+ #endif
+ 
+ /*! @brief LPI2C status return codes. */
+-- 
+2.43.0
+

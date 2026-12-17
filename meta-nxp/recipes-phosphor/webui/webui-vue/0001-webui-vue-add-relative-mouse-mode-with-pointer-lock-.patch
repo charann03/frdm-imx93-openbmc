@@ -1,0 +1,531 @@
+From b7f7aaeba060e0059f18d17793b98fb078aabbd1 Mon Sep 17 00:00:00 2001
+From: Shreyash Damanwala <shreyash.damanwala@nxp.com>
+Date: Fri, 13 Nov 2026 11:59:01 +0530
+Subject: [PATCH] webui-vue: add relative mouse mode with pointer lock support
+
+- Add mouse mode indicator to KVM status bar
+- Implement absolute and relative mouse modes
+- Add browser pointer lock integration for relative mode
+- Forward synthetic mouse and keyboard events to canvas
+- Support Ctrl+Shift+Q shortcut to exit pointer lock
+- Get client display resolution and sent to the server
+
+Upstream-Status: Pending
+Signed-off-by: Shreyash Damanwala <shreyash.damanwala@nxp.com>
+---
+ src/views/Operations/Kvm/KvmConsole.vue | 447 +++++++++++++++++++++++-
+ 1 file changed, 444 insertions(+), 3 deletions(-)
+
+diff --git a/src/views/Operations/Kvm/KvmConsole.vue b/src/views/Operations/Kvm/KvmConsole.vue
+index a629074de..d650059f0 100644
+--- a/src/views/Operations/Kvm/KvmConsole.vue
++++ b/src/views/Operations/Kvm/KvmConsole.vue
+@@ -9,6 +9,33 @@
+               <status-icon :status="serverStatusIcon" />
+               <span class="d-none d-md-inline"> {{ serverStatus }}</span>
+             </dd>
++            <template v-if="isConnected">
++              <dt class="d-inline fw-bold me-1 ms-3">Mouse:</dt>
++              <dd class="d-inline">
++                <span
++                  v-if="!isPointerLocked"
++                  class="kvm-mouse-note"
++                  :class="mouseMode === 'absolute' ? 'kvm-mouse-clickable' : 'text-warning'"
++                  :title="mouseMode === 'absolute' ? 'Click to switch to Relative mouse' : ''"
++                  @click="mouseMode === 'absolute' ? setMouseMode('relative') : null"
++                >
++                  {{ mouseMode === 'absolute' ? 'Absolute ↗' : 'Relative' }}
++                </span>
++                <span v-else class="text-danger">
++                  Relative — Press <kbd>Ctrl+Shift+Q</kbd> to exit
++                </span>
++              </dd>
++            </template>
++          <!-- Display client resolution info when connected -->
++          <dl v-if="isConnected && clientResolution" class="mb-2">
++            <dt class="d-inline fw-bold me-1">
++              {{ $t('pageKvm.clientResolution', 'Display:') }}
++            </dt>
++            <dd class="d-inline small text-muted">
++              {{ clientResolution.width }}×{{ clientResolution.height }}
++              ({{ clientResolution.source }})
++            </dd>
++          </dl>            
+           </dl>
+         </b-col>
+ 
+@@ -50,6 +77,14 @@ const Connecting = 0;
+ const Connected = 1;
+ const Disconnected = 2;
+ 
++// Chrome sometimes reports huge spurious movementX/Y while pointer is locked
++const MAX_MOVEMENT_PER_EVENT = 300;
++// When the virtual cursor gets within this fraction of an edge, recenter it
++const RECENTER_MARGIN = 0.2;
++
++const synthMouseEvents = new WeakSet();
++const synthKeyEvents = new WeakSet();
++
+ export default {
+   name: 'KvmConsole',
+   components: { StatusIcon, IconLaunch, IconArrowDown },
+@@ -68,6 +103,20 @@ export default {
+       status: Connecting,
+       convasRef: null,
+       resizeKvmWindow: null,
++      mouseMode: 'absolute',
++      isPointerLocked: false,
++      relX: 0,
++      relY: 0,
++      onPointerLockChange: null,
++      onPointerLockError: null,
++      onMouseMove: null,
++      onMouseDown: null,
++      onMouseUp: null,
++      onWheel: null,
++      onKeyDown: null,
++      onKeyUp: null,
++      /** Detected client display resolution: { width, height, source } */
++      clientResolution: null,      
+     };
+   },
+   computed: {
+@@ -92,21 +141,112 @@ export default {
+     this.$store.dispatch('global/getSystemInfo');
+   },
+   mounted() {
++    this._setupPointerLockListeners();
+     this.openTerminal();
+   },
+   beforeUnmount() {
+     window.removeEventListener('resize', this.resizeKvmWindow);
++    this._teardownRelMouse();
+     this.closeTerminal();
+   },
+   methods: {
++    // -------------------------------------------------------------------------
++    // Client display resolution detection
++    // -------------------------------------------------------------------------
++
++    /**
++     * Attempt to read the client's actual physical display resolution.
++     *
++     * Strategy (in priority order):
++     *  1. window.screen.width/height  – physical screen pixels (best)
++     *  2. window.outerWidth/Height    – browser outer window (fallback)
++     *  3. window.innerWidth/Height    – viewport (last resort)
++     *
++     * devicePixelRatio is applied to convert CSS pixels → physical pixels
++     * for cases 2 and 3.
++     *
++     * Returns { width, height, source } where source describes which method
++     * was used.
++     */
++    detectClientResolution() {
++      const dpr = window.devicePixelRatio || 1;
++
++      // 1. Physical screen (most accurate – reports the monitor's native res)
++      if (
++        window.screen &&
++        window.screen.width > 0 &&
++        window.screen.height > 0
++      ) {
++        return {
++          width: window.screen.width,
++          height: window.screen.height,
++          source: 'screen',
++          dpr,
++        };
++      }
++
++      // 2. Outer window size × DPR
++      if (window.outerWidth > 0 && window.outerHeight > 0) {
++        return {
++          width: Math.round(window.outerWidth * dpr),
++          height: Math.round(window.outerHeight * dpr),
++          source: 'outerWindow',
++          dpr,
++        };
++      }
++
++      // 3. Viewport × DPR
++      return {
++        width: Math.round(window.innerWidth * dpr),
++        height: Math.round(window.innerHeight * dpr),
++        source: 'viewport',
++        dpr,
++      };
++    },
++
++    /**
++     * Send the detected client resolution to obmc-ikvm over the existing
++     * RFB WebSocket using ClientCutText (clipboard) message.
++     *
++     * Format: "RESOLUTION:<width>x<height>"
++     * e.g.  : "RESOLUTION:1920x1080"
++     *
++     * obmc-ikvm ikvm_server.cpp intercepts this in clientCutText handler,
++     * parses the prefix, and calls manager.updateEdid(width, height).
++     * No REST API, no D-Bus, no bmcweb changes needed.
++     */
++    sendResolutionOverRfb(resolution) {
++      if (!this.rfb) {
++        console.warn('[KVM] RFB not ready, cannot send resolution');
++        return;
++      }
++      const msg = `RESOLUTION:${resolution.width}x${resolution.height}`;
++      this.rfb.clipboardPasteFrom(msg);
++      console.info(`[KVM] Sent resolution over RFB clipboard: ${msg}`);
++    },
++
++    // -------------------------------------------------------------------------
++    // KVM terminal lifecycle
++    // -------------------------------------------------------------------------    
+     sendCtrlAltDel() {
+       this.rfb.sendCtrlAltDel();
+     },
+     closeTerminal() {
+-      this.rfb.disconnect();
+-      this.rfb = null;
++      if (this.rfb) {
++        this.rfb.disconnect();
++        this.rfb = null;
++      }
+     },
+-    openTerminal() {
++    async openTerminal() {
++      // 1. Detect client display resolution
++      const resolution = this.detectClientResolution();
++      this.clientResolution = resolution;
++      console.info(
++        `[KVM] Client display: ${resolution.width}x${resolution.height} ` +
++          `(source: ${resolution.source}, DPR: ${resolution.dpr})`,
++      );
++
++      // 2. Open the RFB / noVNC connection
+       const token = this.$store.getters['authentication/token'];
+       this.rfb = new RFB(
+         this.$refs.panel,
+@@ -129,13 +269,290 @@ export default {
+         that.isConnected = true;
+         that.status = Connected;
+         that.setWidthToolbar();
++
++        // 3. Send resolution over the now-open RFB WebSocket.
++        //    obmc-ikvm parses "RESOLUTION:WxH" in clientCutText handler
++        //    and calls updateEdid(w, h) → saves EDID → triggers hotplug.
++        that.sendResolutionOverRfb(that.clientResolution);
+       });
+ 
+       this.rfb.addEventListener('disconnect', () => {
+         this.isConnected = false;
+         that.status = Disconnected;
++        if (that.isPointerLocked) document.exitPointerLock();
++      });
++
++      this._attachInputOverride();
++    },
++
++    // Size of the area the virtual cursor moves in (the canvas, which is
++    // what noVNC maps to framebuffer coordinates)
++    _area() {
++      const canvas = this._canvas();
++      const panel = this.$refs.panel;
++      if (canvas) {
++        const rect = canvas.getBoundingClientRect();
++        if (rect.width > 0 && rect.height > 0) {
++          return { w: rect.width, h: rect.height };
++        }
++      }
++      return {
++        w: panel?.offsetWidth || 1024,
++        h: panel?.offsetHeight || 768,
++      };
++    },
++
++    _recenter() {
++      const { w, h } = this._area();
++      this.relX = w / 2;
++      this.relY = h / 2;
++    },
++
++    setMouseMode(mode) {
++      if (mode === this.mouseMode) return;
++      if (this.isPointerLocked) document.exitPointerLock();
++      this.mouseMode = mode;
++      this._recenter();
++      if (this.rfb) {
++        this.rfb.clipboardPasteFrom(
++          mode === 'relative' ? 'MOUSE_MODE:REL' : 'MOUSE_MODE:ABS',
++        );
++      }
++      if (mode === 'relative') {
++        // Put the virtual cursor at center so the BMC baseline matches
++        this._dispatchMouseToCanvas('mousemove', this.relX, this.relY, 0);
++        this.$nextTick(() => this.$refs.panel?.requestPointerLock());
++      }
++    },
++
++    _canvas() {
++      return this.$refs.panel?.querySelector('canvas') ?? null;
++    },
++
++    _dispatchMouseToCanvas(type, x, y, buttons, button) {
++      const canvas = this._canvas();
++      if (!canvas) return;
++      const rect = canvas.getBoundingClientRect();
++      const synth = new MouseEvent(type, {
++        bubbles: true,
++        cancelable: true,
++        buttons,
++        button:
++          button ?? (buttons & 1 ? 0 : buttons & 4 ? 1 : buttons & 2 ? 2 : 0),
++        clientX: rect.left + Math.round(x),
++        clientY: rect.top + Math.round(y),
++      });
++      synthMouseEvents.add(synth);
++      canvas.dispatchEvent(synth);
++    },
++
++    _forwardKeyToCanvas(ev) {
++      const canvas = this._canvas();
++      if (!canvas) return;
++      const synth = new KeyboardEvent(ev.type, {
++        bubbles: true,
++        cancelable: true,
++        key: ev.key,
++        code: ev.code,
++        keyCode: ev.keyCode,
++        which: ev.which,
++        location: ev.location,
++        ctrlKey: ev.ctrlKey,
++        shiftKey: ev.shiftKey,
++        altKey: ev.altKey,
++        metaKey: ev.metaKey,
++        repeat: ev.repeat,
++      });
++      synthKeyEvents.add(synth);
++      canvas.dispatchEvent(synth);
++    },
++
++    _attachInputOverride() {
++      this.onMouseMove = (ev) => {
++        if (synthMouseEvents.has(ev)) return;
++        if (this.mouseMode !== 'relative' || !this.isPointerLocked) return;
++
++        ev.preventDefault();
++        ev.stopPropagation();
++
++        // Ignore Chrome's spurious huge jumps
++        if (
++          Math.abs(ev.movementX) > MAX_MOVEMENT_PER_EVENT ||
++          Math.abs(ev.movementY) > MAX_MOVEMENT_PER_EVENT
++        ) {
++          return;
++        }
++
++        const { w, h } = this._area();
++        const nx = this.relX + ev.movementX;
++        const ny = this.relY + ev.movementY;
++
++        const mx = w * RECENTER_MARGIN;
++        const my = h * RECENTER_MARGIN;
++
++        if (nx < mx || nx > w - mx || ny < my || ny > h - my) {
++          // Jump back to center and tell the BMC to re-baseline so the
++          // jump itself is not sent to the host as movement.
++          this._recenter();
++          if (this.rfb) this.rfb.clipboardPasteFrom('MOUSE_REL:RESET');
++        } else {
++          this.relX = nx;
++          this.relY = ny;
++        }
++
++        this._dispatchMouseToCanvas(
++          'mousemove',
++          this.relX,
++          this.relY,
++          ev.buttons,
++        );
++      };
++
++      this.onMouseDown = (ev) => {
++        if (synthMouseEvents.has(ev)) return;
++        if (this.mouseMode !== 'relative' || !this.isPointerLocked) return;
++        this._dispatchMouseToCanvas(
++          'mousedown',
++          this.relX,
++          this.relY,
++          ev.buttons,
++          ev.button,
++        );
++        ev.preventDefault();
++        ev.stopPropagation();
++      };
++
++      this.onMouseUp = (ev) => {
++        if (synthMouseEvents.has(ev)) return;
++        if (this.mouseMode !== 'relative' || !this.isPointerLocked) return;
++        this._dispatchMouseToCanvas(
++          'mouseup',
++          this.relX,
++          this.relY,
++          ev.buttons,
++          ev.button,
++        );
++        ev.preventDefault();
++        ev.stopPropagation();
++      };
++
++      // While pointer is locked the wheel event targets the panel, not the
++      // canvas, so noVNC never sees it. Forward it.
++      this.onWheel = (ev) => {
++        if (synthMouseEvents.has(ev)) return;
++        if (this.mouseMode !== 'relative' || !this.isPointerLocked) return;
++        const canvas = this._canvas();
++        if (!canvas) return;
++        const rect = canvas.getBoundingClientRect();
++        const synth = new WheelEvent('wheel', {
++          bubbles: true,
++          cancelable: true,
++          deltaX: ev.deltaX,
++          deltaY: ev.deltaY,
++          deltaMode: ev.deltaMode,
++          clientX: rect.left + Math.round(this.relX),
++          clientY: rect.top + Math.round(this.relY),
++        });
++        synthMouseEvents.add(synth);
++        canvas.dispatchEvent(synth);
++        ev.preventDefault();
++        ev.stopPropagation();
++      };
++
++      this.onKeyDown = (ev) => {
++        if (synthKeyEvents.has(ev)) return;
++        if (!this.isPointerLocked) return;
++        if (ev.ctrlKey && ev.shiftKey && ev.key === 'Q') {
++          document.exitPointerLock();
++          ev.preventDefault();
++          ev.stopPropagation();
++          return;
++        }
++        this._forwardKeyToCanvas(ev);
++        ev.preventDefault();
++      };
++
++      this.onKeyUp = (ev) => {
++        if (synthKeyEvents.has(ev)) return;
++        if (!this.isPointerLocked) return;
++        this._forwardKeyToCanvas(ev);
++        ev.preventDefault();
++      };
++
++      // Single document-level capture listeners (the extra panel-level
++      // mousemove listener was redundant)
++      document.addEventListener('mousemove', this.onMouseMove, {
++        capture: true,
++      });
++      document.addEventListener('mousedown', this.onMouseDown, {
++        capture: true,
++      });
++      document.addEventListener('mouseup', this.onMouseUp, { capture: true });
++      document.addEventListener('wheel', this.onWheel, {
++        capture: true,
++        passive: false,
+       });
++      document.addEventListener('keydown', this.onKeyDown, { capture: true });
++      document.addEventListener('keyup', this.onKeyUp, { capture: true });
+     },
++
++    _setupPointerLockListeners() {
++      this.onPointerLockChange = () => {
++        const locked = document.pointerLockElement === this.$refs.panel;
++        if (!locked && this.isPointerLocked) {
++          this.isPointerLocked = false;
++          this.mouseMode = 'absolute';
++          this._recenter();
++          if (this.rfb) this.rfb.clipboardPasteFrom('MOUSE_MODE:ABS');
++        } else {
++          this.isPointerLocked = locked;
++        }
++      };
++      this.onPointerLockError = () => {
++        console.error('[KVM] Pointer lock request failed');
++      };
++      document.addEventListener('pointerlockchange', this.onPointerLockChange);
++      document.addEventListener('pointerlockerror', this.onPointerLockError);
++    },
++
++    _teardownRelMouse() {
++      if (this.isPointerLocked) document.exitPointerLock();
++      if (this.onMouseMove)
++        document.removeEventListener('mousemove', this.onMouseMove, {
++          capture: true,
++        });
++      if (this.onMouseDown)
++        document.removeEventListener('mousedown', this.onMouseDown, {
++          capture: true,
++        });
++      if (this.onMouseUp)
++        document.removeEventListener('mouseup', this.onMouseUp, {
++          capture: true,
++        });
++      if (this.onWheel)
++        document.removeEventListener('wheel', this.onWheel, {
++          capture: true,
++        });
++      if (this.onKeyDown)
++        document.removeEventListener('keydown', this.onKeyDown, {
++          capture: true,
++        });
++      if (this.onKeyUp)
++        document.removeEventListener('keyup', this.onKeyUp, {
++          capture: true,
++        });
++      if (this.onPointerLockChange)
++        document.removeEventListener(
++          'pointerlockchange',
++          this.onPointerLockChange,
++        );
++      if (this.onPointerLockError)
++        document.removeEventListener(
++          'pointerlockerror',
++          this.onPointerLockError,
++        );
++    },
++
+     setWidthToolbar() {
+       if (
+         this.$refs.panel.children &&
+@@ -188,4 +605,28 @@ export default {
+ .margin-left-full-window {
+   margin-inline-start: 5px;
+ }
++
++.kvm-mouse-note {
++  font-size: inherit;
++}
++
++.kvm-mouse-clickable {
++  color: #0d6efd;
++  cursor: pointer;
++  text-decoration: underline;
++  text-underline-offset: 2px;
++
++  &:hover {
++    color: #0a58ca;
++  }
++}
++
++kbd {
++  background: #333;
++  color: #fff;
++  border: 1px solid #666;
++  border-radius: 3px;
++  padding: 1px 5px;
++  font-size: 0.75rem;
++}
+ </style>
+-- 
+2.34.1
+

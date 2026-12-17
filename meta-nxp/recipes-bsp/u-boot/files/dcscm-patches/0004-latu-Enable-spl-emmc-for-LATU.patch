@@ -1,0 +1,50 @@
+From 38008a04ff7190ef1643839ebebb67c0ecdb9cc2 Mon Sep 17 00:00:00 2001
+From: Arpit Goel <arpit.goel_2@nxp.com>
+Date: Tue, 17 Nov 2026 21:48:25 +0530
+Subject: [PATCH] latu: Enable spl emmc for LATU
+
+Enable spl emmc for latu
+
+Upstream-Status: Pending
+
+Signed-off-by: Arpit Goel <arpit.goel_2@nxp.com>
+
+diff --git a/arch/arm/mach-imx/spl.c b/arch/arm/mach-imx/spl.c
+index 6a78d35cc15..8ac569695a5 100644
+--- a/arch/arm/mach-imx/spl.c
++++ b/arch/arm/mach-imx/spl.c
+@@ -58,6 +58,13 @@ __weak int spl_board_boot_device(enum boot_device boot_dev_spl)
+ 	case SD2_BOOT:
+ 	case MMC2_BOOT:
+ 		return BOOT_DEVICE_MMC2;
++#elif defined(CONFIG_IMX9)
++        case SD1_BOOT:
++        case MMC1_BOOT:
++                return BOOT_DEVICE_MMC1;
++        case SD2_BOOT:
++        case MMC2_BOOT:
++                return BOOT_DEVICE_MMC2;
+ #endif
+ 	case NAND_BOOT:
+ 		return BOOT_DEVICE_NAND;
+diff --git a/configs/imx95_19x19_evk_latu_dcsm_fspi_defconfig b/configs/imx95_19x19_evk_latu_dcsm_fspi_defconfig
+index 31ad1398662..6c0fb520f35 100644
+--- a/configs/imx95_19x19_evk_latu_dcsm_fspi_defconfig
++++ b/configs/imx95_19x19_evk_latu_dcsm_fspi_defconfig
+@@ -116,7 +116,7 @@ CONFIG_ENV_IS_NOWHERE=y
+ CONFIG_ENV_IS_IN_MMC=y
+ CONFIG_ENV_IS_IN_SPI_FLASH=y
+ CONFIG_ENV_RELOC_GD_ENV_ADDR=y
+-CONFIG_ENV_MMC_DEVICE_INDEX=1
++CONFIG_ENV_MMC_DEVICE_INDEX=0
+ CONFIG_ENV_VARS_UBOOT_RUNTIME_CONFIG=y
+ CONFIG_USE_ETHPRIME=y
+ CONFIG_ETHPRIME="eth0"
+@@ -262,3 +262,4 @@ CONFIG_NVME=y
+ CONFIG_NVME_PCI=y
+ CONFIG_CMD_NVME=y
+ CONFIG_CLK_IMX95_BLKCTRL=y
++CONFIG_SPL_MMC=y
+-- 
+2.43.0
+

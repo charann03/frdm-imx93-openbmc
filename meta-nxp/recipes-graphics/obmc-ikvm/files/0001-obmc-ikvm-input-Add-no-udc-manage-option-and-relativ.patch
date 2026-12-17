@@ -1,0 +1,1596 @@
+From 78caaabb31a8c1d2eef04c0d060bafd32bc43ff6 Mon Sep 17 00:00:00 2001
+From: Shreyash Damanwala <shreyash.damanwala@nxp.com>
+Date: Fri, 13 Nov 2026 15:43:49 +0530
+Subject: [PATCH] obmc-ikvm: input: Add --no-udc manage option and relative 
+ mouse pointer
+
+- New CLI flag (-n / --no-udc manage)
+- Skip UDC bind/unbind; hidg devices stay persistent
+- Useful when external tools manage UDC (usb-hid-forward etc.)
+- Add relative mouse pointer support
+- Add dynamically read the client display resolution and create a EDID.
+
+Upstream-Status: Pending
+Signed-off-by: Shreyash Damanwala <shreyash.damanwala@nxp.com>
+---
+ ikvm_args.cpp    |  25 ++-
+ ikvm_args.hpp    |  29 +++
+ ikvm_edid.cpp    | 462 +++++++++++++++++++++++++++++++++++++++++++++++
+ ikvm_edid.hpp    | 141 +++++++++++++++
+ ikvm_input.cpp   | 377 ++++++++++++++++++++++++++++++--------
+ ikvm_input.hpp   |  77 +++++++-
+ ikvm_manager.cpp |  80 +++++++-
+ ikvm_manager.hpp |  18 +-
+ ikvm_server.cpp  |   1 +
+ meson.build      |   1 +
+ 10 files changed, 1120 insertions(+), 91 deletions(-)
+ create mode 100644 ikvm_edid.cpp
+ create mode 100644 ikvm_edid.hpp
+
+diff --git a/ikvm_args.cpp b/ikvm_args.cpp
+index 11d19f0..91063d9 100644
+--- a/ikvm_args.cpp
++++ b/ikvm_args.cpp
+@@ -9,16 +9,17 @@ namespace ikvm
+ {
+ Args::Args(int argc, char* argv[]) :
+     frameRate(30), subsampling(0), timeoutSeconds(-1), calcFrameCRC{false},
+-    commandLine(argc, argv)
++    noUdcManage(false), commandLine(argc, argv)
+ {
+     int option;
+-    const char* opts = "f:s:hk:p:u:v:ct:";
++    const char* opts = "f:s:hk:p:r:u:v:ct:n";
+     struct option lopts[] = {
+         {"frameRate", 1, nullptr, 'f'},      {"subsampling", 1, nullptr, 's'},
+         {"help", 0, nullptr, 'h'},           {"keyboard", 1, nullptr, 'k'},
+-        {"mouse", 1, nullptr, 'p'},          {"udcName", 1, nullptr, 'u'},
+-        {"videoDevice", 1, nullptr, 'v'},    {"calcCRC", 0, nullptr, 'c'},
+-        {"timeoutSeconds", 1, nullptr, 't'}, {nullptr, 0, nullptr, 0}};
++        {"mouse", 1, nullptr, 'p'},          {"rel-mouse", 1, nullptr, 'r'},
++        {"udcName", 1, nullptr, 'u'},        {"videoDevice", 1, nullptr, 'v'},
++        {"calcCRC", 0, nullptr, 'c'},        {"timeoutSeconds", 1, nullptr, 't'},
++        {"no-udc-manage", 0, nullptr, 'n'},  {nullptr, 0, nullptr, 0}};
+ 
+     while ((option = getopt_long(argc, argv, opts, lopts, nullptr)) != -1)
+     {
+@@ -43,6 +44,9 @@ Args::Args(int argc, char* argv[]) :
+             case 'p':
+                 pointerPath = std::string(optarg);
+                 break;
++            case 'r':
++                relPointerPath = std::string(optarg);
++                break;
+             case 'u':
+                 udcName = std::string(optarg);
+                 break;
+@@ -57,13 +61,15 @@ Args::Args(int argc, char* argv[]) :
+                 if (timeoutSeconds < 0)
+                     timeoutSeconds = -1;
+                 break;
++            case 'n':
++                noUdcManage = true;
++                break;
+         }
+     }
+ }
+ 
+ void Args::printUsage()
+ {
+-    // use fprintf(stderr to match rfbUsage()
+     fprintf(stderr, "OpenBMC IKVM daemon\n");
+     fprintf(stderr, "Usage: obmc-ikvm [options]\n");
+     fprintf(stderr, "-f frame rate          try this frame rate\n");
+@@ -71,6 +77,7 @@ void Args::printUsage()
+     fprintf(stderr, "-h, --help             show this message and exit\n");
+     fprintf(stderr, "-k device              HID keyboard gadget device\n");
+     fprintf(stderr, "-p device              HID mouse gadget device\n");
++    fprintf(stderr, "-r device              HID relative mouse gadget device\n");
+     fprintf(stderr,
+             "-u udc name            UDC that HID gadget will connect to\n");
+     fprintf(stderr, "-v device              V4L2 device\n");
+@@ -78,6 +85,12 @@ void Args::printUsage()
+         stderr,
+         "-c, --calcCRC          Calculate CRC for each frame to save bandwidth\n");
+     fprintf(stderr, "-t timeout             Idle timeout in seconds \n");
++    fprintf(stderr,
++            "-n, --no-udc-manage    Do not bind/unbind the UDC on client\n"
++            "                       connect/disconnect.  hidg* devices remain\n"
++            "                       persistent and are managed externally.\n"
++            "                       Implies UDC must already be bound before\n"
++            "                       obmc-ikvm starts.\n");
+     rfbUsage();
+ }
+ 
+diff --git a/ikvm_args.hpp b/ikvm_args.hpp
+index beca8d9..9807203 100644
+--- a/ikvm_args.hpp
++++ b/ikvm_args.hpp
+@@ -98,6 +98,17 @@ class Args
+         return pointerPath;
+     }
+ 
++    /*
++     * @brief Get the path to the USB relative mouse device
++     *
++     * @return Reference to the string storing the path to the relative mouse
++     *         device (empty string if not configured)
++     */
++    inline const std::string& getRelPointerPath() const
++    {
++        return relPointerPath;
++    }
++
+     /*
+      * @brief Get the name of UDC
+      *
+@@ -138,6 +149,20 @@ class Args
+         return timeoutSeconds;
+     }
+ 
++    /*
++     * @brief Get the no-UDC-manage flag
++     *
++     * @return True if obmc-ikvm must NOT bind/unbind the UDC.
++     *         When true, the hidg* devices are persistent and managed
++     *         externally (e.g. by usb-hid-forward).  obmc-ikvm will
++     *         open/close the hidg fds on client connect/disconnect but
++     *         will never write to the UDC configfs file.
++     */
++    inline bool getNoUdcManage() const
++    {
++        return noUdcManage;
++    }
++
+   private:
+     /* @brief Prints the application usage to stderr */
+     void printUsage();
+@@ -153,6 +178,8 @@ class Args
+     std::string keyboardPath;
+     /* @brief Path to the USB mouse device */
+     std::string pointerPath;
++    /* @brief Path to the USB relative mouse device (empty = not configured) */
++    std::string relPointerPath;
+     /* @brief Name of UDC */
+     std::string udcName;
+     /* @brief Path to the V4L2 video device */
+@@ -161,6 +188,8 @@ class Args
+     int timeoutSeconds;
+     /* @brief Identical frames detection */
+     bool calcFrameCRC;
++    /* @brief When true, UDC bind/unbind is suppressed */
++    bool noUdcManage;
+     /* @brief Original command line arguments passed to the application */
+     CommandLine commandLine;
+ };
+diff --git a/ikvm_edid.cpp b/ikvm_edid.cpp
+new file mode 100644
+index 0000000..30cc4f0
+--- /dev/null
++++ b/ikvm_edid.cpp
+@@ -0,0 +1,462 @@
++#include "ikvm_edid.hpp"
++
++#include <cerrno>
++#include <cstring>
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <stdexcept>
++
++namespace ikvm
++{
++
++/* ---------------------------------------------------------------------------
++ * Standard resolution table -- i.MX95 HW JPEG aligned resolutions ONLY.
++ *
++ * i.MX95 HW JPEG (mxc-jpeg driver) alignment requirements:
++ *   RGB/YUV444 : W and H must be multiple of 8
++ *   YUV420     : W and H must be multiple of 16  (most common video format)
++ *   Range      : 64 <= W,H <= 8192
++ *
++ * Only resolutions that are natively /16 (no padding needed for ANY format)
++ * are listed here. Non-standard or misaligned inputs (e.g. 1366x768, 1440x900,
++ * 1600x900, 1680x1050) are snapped to the nearest entry in this table.
++ *
++ * Excluded (need YUV420 padding -- kept as snap targets only):
++ *   800x600   -> snaps to 1024x768  (600 not /16 -> padded to 608)
++ *   1920x1080 -> included (/8 native, YUV420 pads to 1088 -- industry standard)
++ *   2560x1080 -> snaps to 2560x1440 (1080 not /16)
++ *   1366x768  -> snaps to 1280x720  (1366 not /8)
++ *   1440x900  -> snaps to 1280x800  (900 not /8)
++ *   1600x900  -> snaps to 1600x896* (900 not /8) -- use 1920x1080
++ *   1680x1050 -> snaps to 1920x1080 (1050 not /8)
++ * --------------------------------------------------------------------------*/
++const Edid::StdRes Edid::stdResolutions[] = {
++    /*  W      H    Name     */
++    {  640,  480, "VGA"    },
++    {  720,  480, "NTSC"   },
++    {  720,  576, "PAL"    },
++    {  800,  600, "SVGA"   },
++    { 1024,  768, "XGA"    },
++    { 1280,  720, "HD720"  },
++    { 1280, 1024, "SXGA"   },
++    { 1920, 1080, "FHD"    },
++    { 2560, 1440, "QHD"    },
++    { 3840, 2160, "4K-UHD" },
++    {    0,    0, nullptr  },  /* sentinel */
++};
++
++/* ---------------------------------------------------------------------------
++ * Master timing table -- CEA-861 / DMT / VESA
++ * Fields: width, height, refreshHz, pixClkKHz,
++ *         hBlank, hSyncOffset, hSyncWidth,
++ *         vBlank, vSyncOffset, vSyncWidth, ceaVic
++ * --------------------------------------------------------------------------*/
++struct KnownTiming
++{
++    uint32_t width, height, refresh;
++    uint32_t pixClkKHz;
++    uint32_t hBlank, hSyncOffset, hSyncWidth;
++    uint32_t vBlank, vSyncOffset, vSyncWidth;
++    uint8_t  ceaVic;
++};
++
++static constexpr KnownTiming kTimings[] = {
++    /* ------------------------------------------------------------------ */
++    /* Standard resolutions <= 1920x1080: 60 fps                          */
++    /* ------------------------------------------------------------------ */
++
++    /* 640x480 @ 60 Hz - VGA / CEA VIC 1 */
++    {  640,  480, 60,  25175, 160,  16,  96, 45, 10,  2,  1},
++
++    /* 720x480 @ 60 Hz - NTSC / CEA VIC 2 */
++    {  720,  480, 60,  27000, 138,  16,  62, 45,  9,  6,  2},
++
++    /* 720x576 @ 50 Hz - PAL / CEA VIC 17 (50Hz only - no 60Hz exists) */
++    {  720,  576, 50,  27000, 144,  12,  64, 49,  5,  5, 17},
++
++    /* 800x600 @ 60 Hz - SVGA / DMT */
++    {  800,  600, 60,  40000, 256,  40, 128, 28,  1,  4,  0},
++
++    /* 1024x768 @ 60 Hz - XGA / DMT */
++    { 1024,  768, 60,  65000, 320,  24, 136, 38,  3,  6,  0},
++
++    /* 1280x720 @ 60 Hz - HD720 / CEA VIC 4 */
++    { 1280,  720, 60,  74250, 370, 110,  40, 30,  5,  5,  4},
++
++    /* 1280x1024 @ 60 Hz - SXGA / DMT */
++    { 1280, 1024, 60, 108000, 408,  48, 112, 42,  1,  3,  0},
++
++    /* 1920x1080 @ 60 Hz - FHD / CEA VIC 16 */
++    { 1920, 1080, 60, 148500, 280,  88,  44, 45,  4,  5, 16},
++
++    /* ------------------------------------------------------------------ */
++    /* Standard resolutions > 1080p: 30 fps                               */
++    /* ------------------------------------------------------------------ */
++
++    /* 2560x1440 @ 30 Hz - QHD */
++    { 2560, 1440, 30, 120750, 160,  48,  32, 44,  3,  5,  0},
++
++    /* 3840x2160 @ 30 Hz - 4K UHD / CEA VIC 95 */
++    { 3840, 2160, 30, 297000,  560, 176,  88, 90,  8, 10, 95},
++};
++
++/* ---------------------------------------------------------------------------
++ * snapToStandard
++ * --------------------------------------------------------------------------*/
++void Edid::snapToStandard(uint32_t  w,    uint32_t  h,
++                           uint32_t& snapW, uint32_t& snapH,
++                           const char*& name)
++{
++    snapW = w;
++    snapH = h;
++    name  = "custom";
++
++    uint64_t bestDist = UINT64_MAX;
++
++    for (const StdRes* r = stdResolutions; r->name != nullptr; ++r)
++    {
++        int64_t dw = static_cast<int64_t>(w) - static_cast<int64_t>(r->width);
++        int64_t dh = static_cast<int64_t>(h) - static_cast<int64_t>(r->height);
++        uint64_t dist = static_cast<uint64_t>(dw * dw + dh * dh);
++
++        if (dist < bestDist)
++        {
++            bestDist = dist;
++            snapW    = r->width;
++            snapH    = r->height;
++            name     = r->name;
++        }
++    }
++
++    if (snapW != w || snapH != h)
++    {
++        lg2::info("EDID: non-standard {W}x{H} -> snapped to {SW}x{SH} ({N})",
++                  "W", w, "H", h, "SW", snapW, "SH", snapH, "N", name);
++    }
++    else
++    {
++        lg2::info("EDID: standard resolution {W}x{H} ({N})",
++                  "W", w, "H", h, "N", name);
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * calcCvt - CVT approximation for unknown modes
++ * --------------------------------------------------------------------------*/
++Edid::Timing Edid::calcCvt(uint32_t w, uint32_t h, uint32_t hz)
++{
++    const uint32_t hSyncPct    = 8;
++    const uint32_t vFrontPorch = 3;
++    const uint32_t vSyncLines  = 4;
++    const uint32_t vBackPorch  = 6;
++
++    uint32_t vBlank   = vFrontPorch + vSyncLines + vBackPorch;
++    uint32_t vSyncOff = vFrontPorch;
++    uint32_t vSyncW   = vSyncLines;
++    uint32_t vTotal   = h + vBlank;
++    uint32_t hTotal   = (w * hz * vTotal + 249999) / (hz * vTotal);
++    hTotal = ((hTotal + 7) / 8) * 8;
++
++    uint32_t hBlank   = hTotal - w;
++    uint32_t hSyncW   = (hTotal * hSyncPct / 100 / 8) * 8;
++    uint32_t hSyncOff = hBlank / 2 - hSyncW;
++    uint32_t pixClkKHz = hTotal * vTotal * hz / 1000;
++    pixClkKHz = ((pixClkKHz + 125) / 250) * 250;
++
++    return {w, h, hz, pixClkKHz, hBlank, hSyncOff, hSyncW,
++            vBlank, vSyncOff, vSyncW, 0};
++}
++
++/* ---------------------------------------------------------------------------
++ * findTimings - collect all known fps variants, highest fps first.
++ *
++ * Deduplication: keep only ONE entry per refresh rate (the first match
++ * in the table, which is the canonical/preferred clock for that rate).
++ * This prevents duplicate SVDs and DTDs for e.g. 1080p60 at 148500 vs
++ * 148352 kHz, or 1080p30 at 74250 vs 74176 kHz.
++ * --------------------------------------------------------------------------*/
++std::vector<Edid::Timing> Edid::findTimings(uint32_t width, uint32_t height)
++{
++    std::vector<Timing> result;
++
++    for (const auto& k : kTimings)
++    {
++        if (k.width != width || k.height != height)
++            continue;
++
++        /* Deduplicate by refresh rate only - keep first (canonical) entry */
++        bool dup = false;
++        for (const auto& r : result)
++        {
++            if (r.refreshHz == k.refresh)
++            { dup = true; break; }
++        }
++        if (dup) continue;
++
++        result.emplace_back(Timing{k.width, k.height, k.refresh, k.pixClkKHz,
++                              k.hBlank, k.hSyncOffset, k.hSyncWidth,
++                              k.vBlank, k.vSyncOffset, k.vSyncWidth,
++                              k.ceaVic});
++    }
++
++    /* Sort: highest refresh first */
++    std::sort(result.begin(), result.end(),
++              [](const Timing& a, const Timing& b) {
++                  return a.refreshHz > b.refreshHz;
++              });
++
++    /* CVT fallback if nothing found */
++    if (result.empty())
++    {
++        lg2::warning("EDID: no table entry for {W}x{H}, using CVT",
++                     "W", width, "H", height);
++        if (width <= 1920 && height <= 1080)
++        {
++            result.push_back(calcCvt(width, height, 60));
++            result.push_back(calcCvt(width, height, 30));
++        }
++        else
++        {
++            result.push_back(calcCvt(width, height, 30));
++            result.push_back(calcCvt(width, height, 24));
++        }
++    }
++
++    return result;
++}
++
++/* ---------------------------------------------------------------------------
++ * Constructor
++ * --------------------------------------------------------------------------*/
++Edid::Edid(uint32_t width, uint32_t height)
++{
++    /* Snap to nearest standard resolution */
++    const char* resName = nullptr;
++    snapToStandard(width, height, width_, height_, resName);
++
++    timings_ = findTimings(width_, height_);
++
++    lg2::info("EDID: {W}x{H} ({N}) -- {C} fps variant(s), preferred={R}Hz",
++              "W", width_, "H", height_, "N", resName,
++              "C", static_cast<uint32_t>(timings_.size()),
++              "R", timings_.empty() ? 0u : timings_[0].refreshHz);
++
++    for (const auto& t : timings_)
++        lg2::info("EDID:   {R}Hz {C}kHz VIC={V}",
++                  "R", t.refreshHz, "C", t.pixClkKHz,
++                  "V", static_cast<uint32_t>(t.ceaVic));
++
++    build();
++}
++
++/* ---------------------------------------------------------------------------
++ * writeDtd - 18-byte Detailed Timing Descriptor
++ * --------------------------------------------------------------------------*/
++void Edid::writeDtd(uint8_t* d, const Timing& t)
++{
++    uint16_t pc = static_cast<uint16_t>(t.pixClkKHz / 10);
++    d[0] = pc & 0xFF;
++    d[1] = (pc >> 8) & 0xFF;
++
++    d[2] = t.width  & 0xFF;
++    d[3] = t.hBlank & 0xFF;
++    d[4] = static_cast<uint8_t>(((t.width  >> 4) & 0xF0) |
++                                 ((t.hBlank >> 8) & 0x0F));
++    d[5] = t.height & 0xFF;
++    d[6] = t.vBlank & 0xFF;
++    d[7] = static_cast<uint8_t>(((t.height >> 4) & 0xF0) |
++                                  ((t.vBlank >> 8) & 0x0F));
++    d[8]  = t.hSyncOffset & 0xFF;
++    d[9]  = t.hSyncWidth  & 0xFF;
++    d[10] = static_cast<uint8_t>(((t.vSyncOffset & 0x0F) << 4) |
++                                   (t.vSyncWidth  & 0x0F));
++    d[11] = 0x00;
++
++    uint16_t hMm = static_cast<uint16_t>(t.width  * 254 / 960);
++    uint16_t vMm = static_cast<uint16_t>(t.height * 254 / 960);
++    d[12] = hMm & 0xFF;
++    d[13] = vMm & 0xFF;
++    d[14] = static_cast<uint8_t>(((hMm >> 4) & 0xF0) |
++                                   ((vMm >> 8) & 0x0F));
++    d[15] = 0x00;
++    d[16] = 0x00;
++    d[17] = 0x1E;
++}
++
++/* ---------------------------------------------------------------------------
++ * fixChecksum
++ * --------------------------------------------------------------------------*/
++void Edid::fixChecksum(uint8_t* block, size_t len)
++{
++    uint32_t sum = 0;
++    for (size_t i = 0; i < len - 1; ++i)
++        sum += block[i];
++    block[len - 1] = static_cast<uint8_t>((256 - (sum % 256)) % 256);
++}
++
++/* ---------------------------------------------------------------------------
++ * build - assemble the full 256-byte EDID
++ * --------------------------------------------------------------------------*/
++void Edid::build()
++{
++    edid.fill(0);
++    uint8_t* e = edid.data();
++
++    /* ---- Block 0: Base EDID ---- */
++    e[0]=0x00; e[1]=0xFF; e[2]=0xFF; e[3]=0xFF;
++    e[4]=0xFF; e[5]=0xFF; e[6]=0xFF; e[7]=0x00;
++
++    e[8]  = MFR_BYTE0;
++    e[9]  = MFR_BYTE1;
++    e[10] = 0x01; e[11] = 0x00;
++    e[12] = e[13] = e[14] = e[15] = 0x00;
++    e[16] = 0x01; e[17] = 0x22;   /* Week 1, Year 2024 */
++    e[18] = 0x01; e[19] = 0x03;   /* EDID 1.3 */
++    e[20] = 0x80;                  /* digital input */
++    e[21] = static_cast<uint8_t>(width_  * 254 / 9600);
++    e[22] = static_cast<uint8_t>(height_ * 254 / 9600);
++    e[23] = 0x78;                  /* Gamma 2.2 */
++    e[24] = 0x0A;                  /* preferred timing in DTD1, RGB */
++
++    /* Chromaticity (sRGB) */
++    e[25]=0xEE; e[26]=0x91; e[27]=0xA3; e[28]=0x54;
++    e[29]=0x4C; e[30]=0x99; e[31]=0x26; e[32]=0x0F;
++    e[33]=0x50; e[34]=0x54;
++
++    /* Established / standard timings: all unused */
++    e[35]=0x00; e[36]=0x00; e[37]=0x00;
++    for (int i = 0; i < 8; ++i)
++    { e[38+i*2]=0x01; e[38+i*2+1]=0x01; }
++
++    /* DTD1: preferred = highest fps */
++    if (!timings_.empty())
++        writeDtd(&e[54], timings_[0]);
++
++    /* DTD2: Monitor Name */
++    e[72]=0x00; e[73]=0x00; e[74]=0x00; e[75]=0xFC; e[76]=0x00;
++    {
++        const char name[] = "NXP Display";
++        uint8_t* p = &e[77]; int i = 0;
++        while (name[i] && i < 13) { p[i]=static_cast<uint8_t>(name[i]); ++i; }
++        if (i < 13) p[i++] = 0x0A;
++        while (i < 13) p[i++] = 0x20;
++    }
++
++    /* DTD3: Serial Number */
++    e[90]=0x00; e[91]=0x00; e[92]=0x00; e[93]=0xFF; e[94]=0x00;
++    {
++        const char serial[] = "NXP00000001";
++        uint8_t* p = &e[95]; int i = 0;
++        while (serial[i] && i < 13) { p[i]=static_cast<uint8_t>(serial[i]); ++i; }
++        if (i < 13) p[i++] = 0x0A;
++        while (i < 13) p[i++] = 0x20;
++    }
++
++    /* DTD4: Dummy */
++    e[108]=0x00; e[109]=0x00; e[110]=0x00; e[111]=0x10; e[112]=0x00;
++
++    e[126] = 0x01;  /* 1 extension block */
++    fixChecksum(&e[0], 128);
++
++    /* ---- Block 1: CEA-861 Extension ---- */
++    uint8_t* cea = &e[128];
++    cea[0] = 0x02;  /* CEA tag */
++    cea[1] = 0x03;  /* Revision 3 */
++    /* cea[2] = DTD offset -- set below */
++    /* cea[3] = flags -- set below */
++
++    /* Build SVD block (Video Data Block, tag=0x40)
++     * Deduplicate VICs - only add each VIC once.
++     * First valid VIC gets native bit (0x80) set. */
++    uint8_t svds[32];
++    uint8_t nSvd = 0;
++    bool firstVic = true;
++    for (const auto& t : timings_)
++    {
++        if (t.ceaVic == 0 || nSvd >= 31) continue;
++        /* Skip duplicate VICs */
++        bool dupVic = false;
++        for (uint8_t i = 0; i < nSvd; ++i)
++        {
++            if ((svds[i] & 0x7Fu) == (t.ceaVic & 0x7Fu))
++            { dupVic = true; break; }
++        }
++        if (dupVic) continue;
++        svds[nSvd++] = static_cast<uint8_t>(
++            (firstVic ? 0x80u : 0x00u) | (t.ceaVic & 0x7Fu));
++        firstVic = false;
++    }
++
++    uint8_t pos = 4;
++    if (nSvd > 0)
++    {
++        cea[pos++] = static_cast<uint8_t>(0x40u | nSvd);
++        for (uint8_t i = 0; i < nSvd; ++i)
++            cea[pos++] = svds[i];
++    }
++
++    cea[2] = pos;  /* DTD offset */
++
++    uint8_t nNative = static_cast<uint8_t>(
++        timings_.size() < 15u ? timings_.size() : 15u);
++    cea[3] = nNative & 0x0Fu;
++
++    /* Write DTDs for all fps variants */
++    uint8_t nDtd = 0;
++    for (const auto& t : timings_)
++    {
++        if (pos + 18 > 127) break;
++        writeDtd(&cea[pos], t);
++        pos += 18;
++        nDtd++;
++    }
++
++    fixChecksum(&e[128], 128);
++
++    lg2::info("EDID: built {W}x{H} -- {S} SVDs {D} DTDs in CEA block",
++              "W", width_, "H", height_,
++              "S", static_cast<uint32_t>(nSvd),
++              "D", static_cast<uint32_t>(nDtd));
++}
++
++/* ---------------------------------------------------------------------------
++ * save
++ * --------------------------------------------------------------------------*/
++bool Edid::save(const std::string& path) const
++{
++    try
++    {
++        std::filesystem::path p(path);
++        if (p.has_parent_path())
++            std::filesystem::create_directories(p.parent_path());
++
++        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
++        if (!ofs)
++        {
++            lg2::error("EDID: cannot open {PATH}: {ERR}",
++                       "PATH", path, "ERR", strerror(errno));
++            return false;
++        }
++        ofs.write(reinterpret_cast<const char*>(edid.data()),
++                  static_cast<std::streamsize>(edid.size()));
++        if (!ofs)
++        {
++            lg2::error("EDID: write failed to {PATH}", "PATH", path);
++            return false;
++        }
++        lg2::info("EDID: saved {W}x{H} ({N} fps) to {PATH}",
++                  "W", width_, "H", height_,
++                  "N", static_cast<uint32_t>(timings_.size()),
++                  "PATH", path);
++        return true;
++    }
++    catch (const std::exception& ex)
++    {
++        lg2::error("EDID: exception saving {PATH}: {ERR}",
++                   "PATH", path, "ERR", ex.what());
++        return false;
++    }
++}
++
++} // namespace ikvm
+\ No newline at end of file
+diff --git a/ikvm_edid.hpp b/ikvm_edid.hpp
+new file mode 100644
+index 0000000..ae957ba
+--- /dev/null
++++ b/ikvm_edid.hpp
+@@ -0,0 +1,141 @@
++#pragma once
++
++#include <phosphor-logging/lg2.hpp>
++
++#include <array>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace ikvm
++{
++
++/*
++ * @class Edid
++ * @brief Generates a 256-byte EDID binary (base block + CEA-861 extension)
++ *        for a given resolution.
++ *
++ * Design:
++ *   - Manufacturer ID is always NXP (0x3B10).
++ *   - Non-standard resolutions are snapped to the nearest standard resolution
++ *     before EDID generation (e.g. 1366x768 -> 1366x768 exact,
++ *     1600x1024 -> 1680x1050, Surface Pro 2736x1824 -> 2560x1600).
++ *   - DTD1 (preferred) = highest available fps for the snapped resolution.
++ *   - CEA extension block contains SVDs for ALL fps variants of the resolution.
++ *   - All other resolutions/timings are zeroed (established/standard = 0).
++ *
++ * Refresh rate policy (inside findTimings):
++ *   resolution <= 1920x1080 -> preferred = 60 Hz
++ *   resolution >  1920x1080 -> preferred = 30 Hz
++ */
++class Edid
++{
++  public:
++    /* @brief NXP manufacturer ID bytes (N=14,X=24,P=16 -> 0x3B10) */
++    static constexpr uint8_t MFR_BYTE0 = 0x3B;
++    static constexpr uint8_t MFR_BYTE1 = 0x10;
++
++    /* @brief Default EDID save path */
++    static constexpr const char* defaultPath = "/etc/kvm/remote_edid";
++
++    /*
++     * @brief Constructs an Edid for the given resolution.
++     *        Non-standard resolutions are automatically snapped to the
++     *        nearest supported standard resolution.
++     *        All available fps variants are included in the CEA block.
++     *
++     * @param[in] width  - Horizontal active pixels (client display)
++     * @param[in] height - Vertical active lines   (client display)
++     */
++    Edid(uint32_t width, uint32_t height);
++
++    /*
++     * @brief Writes the 256-byte EDID binary to the given path.
++     *
++     * @param[in] path - Filesystem path to write the .bin file
++     * @return true on success, false on error
++     */
++    bool save(const std::string& path = defaultPath) const;
++
++    /*
++     * @brief Returns a const reference to the raw 256-byte EDID data.
++     */
++    const std::array<uint8_t, 256>& data() const { return edid; }
++
++    /*
++     * @brief Returns the snapped (standard) width used for EDID generation.
++     */
++    uint32_t snappedWidth()  const { return width_;  }
++
++    /*
++     * @brief Returns the snapped (standard) height used for EDID generation.
++     */
++    uint32_t snappedHeight() const { return height_; }
++
++  private:
++    /*
++     * @struct Timing
++     * @brief One resolved timing entry
++     */
++    struct Timing
++    {
++        uint32_t width, height, refreshHz;
++        uint32_t pixClkKHz;
++        uint32_t hBlank, hSyncOffset, hSyncWidth;
++        uint32_t vBlank, vSyncOffset, vSyncWidth;
++        uint8_t  ceaVic;
++    };
++
++    /*
++     * @struct StdRes
++     * @brief A supported standard resolution entry
++     */
++    struct StdRes
++    {
++        uint32_t    width;
++        uint32_t    height;
++        const char* name;
++    };
++
++    /* @brief Table of all supported standard resolutions */
++    static const StdRes stdResolutions[];
++
++    /* @brief Build the full EDID */
++    void build();
++
++    /* @brief Compute checksum so block sums to 0 mod 256 */
++    void fixChecksum(uint8_t* block, size_t len);
++
++    /* @brief Write an 18-byte DTD */
++    static void writeDtd(uint8_t* dst, const Timing& t);
++
++    /*
++     * @brief Snap an arbitrary resolution to the nearest standard one.
++     *        Uses Euclidean distance in pixel space.
++     *
++     * @param[in]  w      - Input width
++     * @param[in]  h      - Input height
++     * @param[out] snapW  - Snapped width
++     * @param[out] snapH  - Snapped height
++     * @param[out] name   - Name of the snapped resolution
++     */
++    static void snapToStandard(uint32_t  w,    uint32_t  h,
++                                uint32_t& snapW, uint32_t& snapH,
++                                const char*& name);
++
++    /*
++     * @brief Find all known timings for a resolution, sorted highest fps first.
++     */
++    static std::vector<Timing> findTimings(uint32_t width, uint32_t height);
++
++    /* @brief CVT approximation for unknown modes */
++    static Timing calcCvt(uint32_t width, uint32_t height, uint32_t hz);
++
++    uint32_t width_;   /* snapped width  */
++    uint32_t height_;  /* snapped height */
++
++    std::vector<Timing> timings_;
++    std::array<uint8_t, 256> edid{};
++};
++
++} // namespace ikvm
+\ No newline at end of file
+diff --git a/ikvm_input.cpp b/ikvm_input.cpp
+index 37d5a8f..59930b3 100644
+--- a/ikvm_input.cpp
++++ b/ikvm_input.cpp
+@@ -10,6 +10,12 @@
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ 
++#include <algorithm>
++#include <chrono>
++#include <climits>
++#include <cstring>
++#include <thread>
++
+ #include <phosphor-logging/elog-errors.hpp>
+ #include <phosphor-logging/elog.hpp>
+ #include <phosphor-logging/lg2.hpp>
+@@ -23,12 +29,19 @@ using namespace phosphor::logging;
+ using namespace sdbusplus::xyz::openbmc_project::Common::File::Error;
+ 
+ Input::Input(const std::string& kbdPath, const std::string& ptrPath,
+-             const std::string& udc) :
+-    keyboardFd(-1), pointerFd(-1), keyboardReport{0}, pointerReport{0},
+-    keyboardPath(kbdPath), pointerPath(ptrPath), udcName(udc)
++             const std::string& relPtrPath, const std::string& udc,
++             bool noUdcManage) :
++    keyboardFd(-1), pointerFd(-1), relPointerFd(-1), keyboardReport{0},
++    pointerReport{0}, relPointerReport{0}, keyboardPath(kbdPath),
++    pointerPath(ptrPath), relPointerPath(relPtrPath), udcName(udc),
++    noUdcManage(noUdcManage), relMouseMode(false), lastX(0), lastY(0),
++    relFirstEvent(true), relLastButtons(0)
+ {
+-    hidUdcStream.exceptions(std::ofstream::failbit | std::ofstream::badbit);
+-    hidUdcStream.open(hidUdcPath, std::ios::out | std::ios::app);
++    if (!noUdcManage)
++    {
++        hidUdcStream.exceptions(std::ofstream::failbit | std::ofstream::badbit);
++        hidUdcStream.open(hidUdcPath, std::ios::out | std::ios::app);
++    }
+ }
+ 
+ Input::~Input()
+@@ -43,62 +56,81 @@ Input::~Input()
+         close(pointerFd);
+     }
+ 
++    if (relPointerFd >= 0)
++    {
++        close(relPointerFd);
++    }
++
+     disconnect();
+-    hidUdcStream.close();
++    if (!noUdcManage)
++    {
++        hidUdcStream.close();
++    }
+ }
+ 
+ void Input::connect()
+ {
+-    try
++    if (!noUdcManage)
+     {
+-        if (udcName.empty())
++        try
+         {
+-            bool found = false;
+-            for (const auto& port : fs::directory_iterator(usbVirtualHubPath))
++            if (udcName.empty())
+             {
+-                // /sys/bus/platform/devices/1e6a0000.usb-vhub/1e6a0000.usb-vhub:pX
+-                if (fs::is_directory(port) && !fs::is_symlink(port))
++                bool found = false;
++                for (const auto& port :
++                     fs::directory_iterator(usbVirtualHubPath))
+                 {
+-                    for (const auto& gadget :
+-                         fs::directory_iterator(port.path()))
++                    // /sys/bus/platform/devices/1e6a0000.usb-vhub/1e6a0000.usb-vhub:pX
++                    if (fs::is_directory(port) && !fs::is_symlink(port))
+                     {
+-                        // Kernel 6.0:
+-                        // /sys/.../1e6a0000.usb-vhub:pX/gadget.Y/suspended
+-                        // Kernel 5.15:
+-                        // /sys/.../1e6a0000.usb-vhub:pX/gadget/suspended
+-                        if (fs::is_directory(gadget) &&
+-                            gadget.path().string().find("gadget") !=
+-                                std::string::npos &&
+-                            !fs::exists(gadget.path() / "suspended"))
++                        for (const auto& gadget :
++                             fs::directory_iterator(port.path()))
+                         {
+-                            const std::string portId = port.path().filename();
+-                            hidUdcStream << portId << std::endl;
+-                            found = true;
+-                            break;
++                            // Kernel 6.0:
++                            // /sys/.../1e6a0000.usb-vhub:pX/gadget.Y/suspended
++                            // Kernel 5.15:
++                            // /sys/.../1e6a0000.usb-vhub:pX/gadget/suspended
++                            if (fs::is_directory(gadget) &&
++                                gadget.path().string().find("gadget") !=
++                                    std::string::npos &&
++                                !fs::exists(gadget.path() / "suspended"))
++                            {
++                                const std::string portId =
++                                    port.path().filename();
++                                hidUdcStream << portId << std::endl;
++                                found = true;
++                                break;
++                            }
+                         }
+                     }
++                    if (found)
++                    {
++                        break;
++                    }
+                 }
+-                if (found)
+-                {
+-                    break;
+-                }
++            }
++            else // If UDC has been specified by '-u' parameter, connect to it.
++            {
++                hidUdcStream << udcName << std::endl;
+             }
+         }
+-        else // If UDC has been specified by '-u' parameter, connect to it.
++        catch (fs::filesystem_error& e)
+         {
+-            hidUdcStream << udcName << std::endl;
++            lg2::error("Failed to search USB virtual hub port {ERROR}", "ERROR",
++                       e.what());
++            return;
++        }
++        catch (std::ofstream::failure& e)
++        {
++            lg2::error("Failed to connect HID gadget {ERROR}", "ERROR",
++                       e.what());
++            return;
+         }
+     }
+-    catch (fs::filesystem_error& e)
+-    {
+-        lg2::error("Failed to search USB virtual hub port {ERROR}", "ERROR",
+-                   e.what());
+-        return;
+-    }
+-    catch (std::ofstream::failure& e)
++    else
+     {
+-        lg2::error("Failed to connect HID gadget {ERROR}", "ERROR", e.what());
+-        return;
++        lg2::info("no-udc-manage: skipping UDC bind - hidg devices are "
++                  "persistent");
+     }
+ 
+     if (!keyboardPath.empty())
+@@ -127,6 +159,18 @@ void Input::connect()
+                            pointerPath.c_str()));
+         }
+     }
++
++    if (!relPointerPath.empty())
++    {
++        relPointerFd =
++            open(relPointerPath.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
++        if (relPointerFd < 0)
++        {
++            lg2::error("Failed to open rel mouse device {PATH} {ERROR}", "PATH",
++                       relPointerPath.c_str(), "ERROR", strerror(errno));
++            relPointerPath.clear();
++        }
++    }
+ }
+ 
+ void Input::disconnect()
+@@ -143,14 +187,32 @@ void Input::disconnect()
+         pointerFd = -1;
+     }
+ 
+-    try
++    if (relPointerFd >= 0)
+     {
+-        hidUdcStream << "" << std::endl;
++        close(relPointerFd);
++        relPointerFd = -1;
++    }
++
++    /* New session starts with a fresh baseline */
++    relFirstEvent = true;
++    relLastButtons = 0;
++
++    if (!noUdcManage)
++    {
++        try
++        {
++            hidUdcStream << "" << std::endl;
++        }
++        catch (std::ofstream::failure& e)
++        {
++            lg2::error("Failed to disconnect HID gadget {ERROR}", "ERROR",
++                       e.what());
++        }
+     }
+-    catch (std::ofstream::failure& e)
++    else
+     {
+-        lg2::error("Failed to disconnect HID gadget {ERROR}", "ERROR",
+-                   e.what());
++        lg2::info("no-udc-manage: skipping UDC unbind - hidg devices remain "
++                  "persistent");
+     }
+ }
+ 
+@@ -230,6 +292,84 @@ void Input::keyEvent(rfbBool down, rfbKeySym key, rfbClientPtr cl)
+     }
+ }
+ 
++void Input::setMouseMode(bool relative)
++{
++    if (relative && relPointerFd < 0)
++    {
++        lg2::warning("Relative mouse requested but -r device not configured");
++        return;
++    }
++    relMouseMode = relative;
++    lastX = 0;
++    lastY = 0;
++    /* First event after a mode switch only sets the baseline */
++    relFirstEvent = true;
++    relLastButtons = 0;
++    if (relative)
++        lg2::info("Mouse mode: RELATIVE");
++    else
++        lg2::info("Mouse mode: ABSOLUTE");
++}
++
++void Input::cutTextHandler(char* text, int len, rfbClientPtr cl)
++{
++    if (!text || len <= 0)
++        return;
++
++    std::string msg(text, static_cast<size_t>(len));
++
++    Server::ClientData* cd = (Server::ClientData*)cl->clientData;
++    if (!cd)
++        return;
++
++    Input* input = cd->input;
++
++    if (msg == "MOUSE_MODE:REL")
++    {
++        lg2::info("ClientCutText received: {MSG}", "MSG", msg.c_str());
++        input->setMouseMode(true);
++    }
++    else if (msg == "MOUSE_MODE:ABS")
++    {
++        lg2::info("ClientCutText received: {MSG}", "MSG", msg.c_str());
++        input->setMouseMode(false);
++    }
++    else if (msg == "MOUSE_REL:RESET")
++    {
++        /* Browser recentered its virtual cursor: re-baseline, no movement.
++         * Not logged - this can fire often. */
++        input->relFirstEvent = true;
++    }
++    else if (msg.rfind("RESOLUTION:", 0) == 0)
++    {
++        /* ----------------------------------------------------------------
++         * "RESOLUTION:WxH" — browser reports its physical display size.
++         * Parse W and H, then invoke the resolution callback so the
++         * Manager can build + save the NXP EDID and trigger hotplug.
++         * Only fires when resolution actually changes (guard is in Manager).
++         * ---------------------------------------------------------------- */
++        const char* spec = msg.c_str() + sizeof("RESOLUTION:") - 1;
++        char* endW = nullptr;
++        char* endH = nullptr;
++        uint32_t w = static_cast<uint32_t>(std::strtoul(spec, &endW, 10));
++        uint32_t h = 0;
++        if (endW && *endW == 'x')
++            h = static_cast<uint32_t>(std::strtoul(endW + 1, &endH, 10));
++
++        if (w > 0 && h > 0)
++        {
++            lg2::info("ClientCutText: client resolution {W}x{H}", "W", w, "H", h);
++            if (input->resolutionCallback)
++                input->resolutionCallback(w, h);
++        }
++        else
++        {
++            lg2::warning("ClientCutText: malformed RESOLUTION msg: {MSG}",
++                         "MSG", msg.c_str());
++        }
++    }
++}
++
+ void Input::pointerEvent(int buttonMask, int x, int y, rfbClientPtr cl)
+ {
+     Server::ClientData* cd = (Server::ClientData*)cl->clientData;
+@@ -239,47 +379,125 @@ void Input::pointerEvent(int buttonMask, int x, int y, rfbClientPtr cl)
+     /* Update the last activity time for session timeout */
+     cd->lastActivityTime = std::chrono::steady_clock::now();
+ 
+-    if (input->pointerFd < 0)
++    if (!input->relMouseMode || input->relPointerFd < 0)
+     {
+-        return;
+-    }
++        /* ---- ABSOLUTE mode (original behaviour) ---------------------- */
++        if (input->pointerFd < 0)
++            return;
+ 
+-    if (buttonMask > 4)
+-    {
+-        input->pointerReport[0] = 0;
+-        if (buttonMask == 8)
++        if (buttonMask > 4)
++        {
++            input->pointerReport[0] = 0;
++            if (buttonMask == 8)
++            {
++                input->pointerReport[5] = 1;
++            }
++            else if (buttonMask == 16)
++            {
++                input->pointerReport[5] = 0xff;
++            }
++        }
++        else
+         {
+-            input->pointerReport[5] = 1;
++            input->pointerReport[0] =
++                ((buttonMask & 0x4) >> 1) | ((buttonMask & 0x2) << 1) |
++                (buttonMask & 0x1);
++            input->pointerReport[5] = 0;
+         }
+-        else if (buttonMask == 16)
++
++        if (x >= 0 && (unsigned int)x < video.getWidth())
+         {
+-            input->pointerReport[5] = 0xff;
++            uint16_t xx = (uint16_t)(x * (SHRT_MAX + 1) / video.getWidth());
++            memcpy(&input->pointerReport[1], &xx, 2);
+         }
++
++        if (y >= 0 && (unsigned int)y < video.getHeight())
++        {
++            uint16_t yy = (uint16_t)(y * (SHRT_MAX + 1) / video.getHeight());
++            memcpy(&input->pointerReport[3], &yy, 2);
++        }
++
++        rfbDefaultPtrAddEvent(buttonMask, x, y, cl);
++        input->writePointer(input->pointerReport, PTR_REPORT_LENGTH,
++                            input->pointerFd);
++        input->lastX = x;
++        input->lastY = y;
+     }
+     else
+     {
+-        input->pointerReport[0] =
++        /* ---- RELATIVE mode -------------------------------------------
++         * 4-byte report: [buttons(1), dx(int8), dy(int8), wheel(int8)]
++         * (must match the HID descriptor of the relative hidg device)
++         *
++         * WebUI-Vue accumulates a virtual cursor via the Pointer Lock API
++         * and sends those coords here; we diff against lastX/lastY.
++         *
++         * - Only the amount actually sent is consumed from lastX/lastY, so
++         *   deltas larger than 127 are flushed in multiple reports instead
++         *   of being lost.
++         * - If a report is dropped, lastX/lastY are not advanced, so the
++         *   movement is retried with the next event.
++         */
++
++        /* Wheel bits (8/16) do not carry button state; keep held buttons
++         * from the last real button state so scrolling doesn't release them.
++         */
++        uint8_t buttons =
+             ((buttonMask & 0x4) >> 1) | ((buttonMask & 0x2) << 1) |
+             (buttonMask & 0x1);
+-        input->pointerReport[5] = 0;
+-    }
+ 
+-    if (x >= 0 && (unsigned int)x < video.getWidth())
+-    {
+-        uint16_t xx = (uint16_t)(x * (SHRT_MAX + 1) / video.getWidth());
++        int8_t wheel = 0;
++        if (buttonMask & 0x8)
++            wheel = 1;
++        else if (buttonMask & 0x10)
++            wheel = -1;
+ 
+-        memcpy(&input->pointerReport[1], &xx, 2);
+-    }
++        /* First event after mode switch / recenter: set baseline only */
++        if (input->relFirstEvent)
++        {
++            input->lastX = x;
++            input->lastY = y;
++            input->relFirstEvent = false;
++        }
+ 
+-    if (y >= 0 && (unsigned int)y < video.getHeight())
+-    {
+-        uint16_t yy = (uint16_t)(y * (SHRT_MAX + 1) / video.getHeight());
++        rfbDefaultPtrAddEvent(buttonMask, x, y, cl);
+ 
+-        memcpy(&input->pointerReport[3], &yy, 2);
+-    }
++        bool first = true;
++        int iter = 0;
++        do
++        {
++            int dx = std::clamp(x - input->lastX, -127, 127);
++            int dy = std::clamp(y - input->lastY, -127, 127);
++            int8_t w = first ? wheel : 0;
+ 
+-    rfbDefaultPtrAddEvent(buttonMask, x, y, cl);
+-    input->writePointer(input->pointerReport);
++            /* Nothing to send */
++            if (dx == 0 && dy == 0 && w == 0 &&
++                buttons == input->relLastButtons)
++            {
++                break;
++            }
++
++            input->relPointerReport[0] = buttons;
++            input->relPointerReport[1] = static_cast<uint8_t>(
++                static_cast<int8_t>(dx));
++            input->relPointerReport[2] = static_cast<uint8_t>(
++                static_cast<int8_t>(dy));
++            input->relPointerReport[3] = static_cast<uint8_t>(w);
++
++            if (!input->writePointer(input->relPointerReport,
++                                     REL_REPORT_LENGTH, input->relPointerFd))
++            {
++                /* Dropped: do NOT advance, remainder retried next event */
++                break;
++            }
++
++            input->lastX += dx; /* consume only what was actually sent */
++            input->lastY += dy;
++            input->relLastButtons = buttons;
++            first = false;
++        } while ((input->lastX != x || input->lastY != y) &&
++                 ++iter < REL_MAX_FLUSH_ITER);
++    }
+ }
+ 
+ void Input::sendWakeupPacket()
+@@ -293,7 +511,7 @@ void Input::sendWakeupPacket()
+         memcpy(&wakeupReport[1], &xy, 2);
+         memcpy(&wakeupReport[3], &xy, 2);
+ 
+-        writePointer(wakeupReport);
++        writePointer(wakeupReport, PTR_REPORT_LENGTH, pointerFd);
+     }
+ 
+     if (keyboardFd >= 0)
+@@ -566,19 +784,20 @@ bool Input::writeKeyboard(const uint8_t* report)
+     return false;
+ }
+ 
+-void Input::writePointer(const uint8_t* report)
++bool Input::writePointer(const uint8_t* report, int len, int fd)
+ {
+     std::unique_lock<std::mutex> lk(ptrMutex);
+     uint retryCount = HID_REPORT_RETRY_MAX;
+ 
+     while (retryCount > 0)
+     {
+-        if (write(pointerFd, report, PTR_REPORT_LENGTH) == PTR_REPORT_LENGTH)
++        if (write(fd, report, static_cast<size_t>(len)) ==
++            static_cast<ssize_t>(len))
+         {
+-            break;
++            return true;
+         }
+ 
+-        if (errno != EAGAIN)
++        if (errno != EAGAIN && errno != EINTR)
+         {
+             if (errno != ESHUTDOWN)
+             {
+@@ -586,7 +805,7 @@ void Input::writePointer(const uint8_t* report)
+                            strerror(errno));
+             }
+ 
+-            break;
++            return false;
+         }
+ 
+         lk.unlock();
+@@ -594,6 +813,10 @@ void Input::writePointer(const uint8_t* report)
+         lk.lock();
+         retryCount--;
+     }
++
++    lg2::warning("HID pointer report dropped after retries (host not "
++                 "polling fast enough)");
++    return false;
+ }
+ 
+ } // namespace ikvm
+diff --git a/ikvm_input.hpp b/ikvm_input.hpp
+index afd2561..e6dcc46 100644
+--- a/ikvm_input.hpp
++++ b/ikvm_input.hpp
+@@ -2,8 +2,10 @@
+ 
+ #include <rfb/rfb.h>
+ 
++#include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
++#include <functional>
+ #include <map>
+ #include <mutex>
+ #include <string>
+@@ -23,10 +25,20 @@ class Input
+      *
+      * @param[in] kbdPath - Path to the USB keyboard device
+      * @param[in] ptrPath - Path to the USB mouse device
++     * @param[in] relPtrPath - Path to the USB relative mouse device
++     *                         (empty string = relative mode not available)
+      * @param[in] udc - Name of UDC
++     * @param[in] noUdcManage - When true, obmc-ikvm will NOT bind/unbind
++     *                          the UDC on client connect/disconnect.
++     *                          The hidg* devices are assumed to be
++     *                          persistent and managed externally
++     *                          obmc-ikvm still opens/closes the hidg fds
++     *                          so HID reports are forwarded while a VNC
++     *                          client is connected.
+      */
+     Input(const std::string& kbdPath, const std::string& ptrPath,
+-          const std::string& udc);
++          const std::string& relPtrPath, const std::string& udc,
++          bool noUdcManage = false);
+     ~Input();
+     Input(const Input&) = delete;
+     Input& operator=(const Input&) = delete;
+@@ -56,6 +68,26 @@ class Input
+      */
+     static void pointerEvent(int buttonMask, int x, int y, rfbClientPtr cl);
+ 
++    /*
++     * @brief RFB ClientCutText handler - receives mouse control messages from
++     *        WebUI-Vue KvmConsole.vue.
++     *        "MOUSE_MODE:REL"  -> relative mode
++     *        "MOUSE_MODE:ABS"  -> absolute mode
++     *        "MOUSE_REL:RESET" -> re-baseline relative position (browser
++     *                             recentered its virtual cursor)
++     *
++     * Signature matches rfbSetXCutTextProcPtr: (char* text, int len,
++     * rfbClientPtr)
++     */
++    static void cutTextHandler(char* text, int len, rfbClientPtr cl);
++
++    /*
++     * @brief Callback invoked when the browser sends "RESOLUTION:WxH"
++     *        over the RFB WebSocket (ClientCutText).
++     *        Set by Manager to call updateEdid(w, h).
++     */
++    std::function<void(uint32_t, uint32_t)> resolutionCallback;
++
+     /* @brief Sends a wakeup data packet to the USB input device */
+     void sendWakeupPacket();
+ 
+@@ -63,6 +95,10 @@ class Input
+     static constexpr int NUM_MODIFIER_BITS = 4;
+     static constexpr int KEY_REPORT_LENGTH = 8;
+     static constexpr int PTR_REPORT_LENGTH = 6;
++    /* Relative report: [buttons, dx (int8), dy (int8), wheel (int8)] */
++    static constexpr int REL_REPORT_LENGTH = 4;
++    /* Safety cap for the delta flush loop in relative mode */
++    static constexpr int REL_MAX_FLUSH_ITER = 64;
+ 
+     /* @brief HID modifier bits mapped to shift and control key codes */
+     static constexpr uint8_t shiftCtrlMap[NUM_MODIFIER_BITS] = {
+@@ -100,20 +136,32 @@ class Input
+     static uint8_t keyToScancode(rfbKeySym key);
+ 
+     bool writeKeyboard(const uint8_t* report);
+-    void writePointer(const uint8_t* report);
++    /*
++     * @brief Write a pointer report to the given hidg fd
++     *
++     * @return true if the full report was written, false if dropped/failed
++     */
++    bool writePointer(const uint8_t* report, int len, int fd);
++    void setMouseMode(bool relative);
+ 
+     /* @brief File descriptor for the USB keyboard device */
+     int keyboardFd;
+-    /* @brief File descriptor for the USB mouse device */
++    /* @brief File descriptor for the USB absolute mouse device */
+     int pointerFd;
++    /* @brief File descriptor for the USB relative mouse device */
++    int relPointerFd;
+     /* @brief Data for keyboard report */
+     uint8_t keyboardReport[KEY_REPORT_LENGTH];
+-    /* @brief Data for pointer report */
++    /* @brief Data for absolute pointer report */
+     uint8_t pointerReport[PTR_REPORT_LENGTH];
++    /* @brief Data for relative pointer report */
++    uint8_t relPointerReport[REL_REPORT_LENGTH];
+     /* @brief Path to the USB keyboard device */
+     std::string keyboardPath;
+-    /* @brief Path to the USB mouse device */
++    /* @brief Path to the USB absolute mouse device */
+     std::string pointerPath;
++    /* @brief Path to the USB relative mouse device (empty = not configured) */
++    std::string relPointerPath;
+     /* @brief Name of UDC */
+     std::string udcName;
+     /*
+@@ -123,6 +171,25 @@ class Input
+     std::map<int, int> keysDown;
+     /* @brief Handle of the HID gadget UDC */
+     std::ofstream hidUdcStream;
++    /*
++     * @brief When true, UDC bind/unbind is suppressed on connect/disconnect.
++     *        hidg* devices are persistent - only the fds are opened/closed.
++     */
++    bool noUdcManage;
++    /* @brief True when relative mouse mode is active */
++    bool relMouseMode;
++    /* @brief Last virtual cursor position used to compute deltas */
++    int lastX;
++    int lastY;
++    /*
++     * @brief True when the next relative event should only set the baseline
++     *        (lastX/lastY) without emitting movement. Set on mode switch and
++     *        when the browser recenters its virtual cursor.
++     */
++    bool relFirstEvent;
++    /* @brief Last button state sent in relative mode */
++    uint8_t relLastButtons;
++
+     /* @brief Mutex for sending keyboard reports */
+     std::mutex keyMutex;
+     /* @brief Mutex for sending pointer reports */
+diff --git a/ikvm_manager.cpp b/ikvm_manager.cpp
+index b283b87..f5327bc 100644
+--- a/ikvm_manager.cpp
++++ b/ikvm_manager.cpp
+@@ -1,16 +1,92 @@
+ #include "ikvm_manager.hpp"
+ 
++#include "ikvm_edid.hpp"
++
++#include <phosphor-logging/lg2.hpp>
++
++#include <cerrno>
++#include <cstring>
++#include <fcntl.h>
+ #include <thread>
++#include <unistd.h>
+ 
+ namespace ikvm
+ {
++
++static constexpr const char* HOTPLUG_PATH =
++    "/sys/module/pci_epf_imx9_vga/parameters/hotplug_detected";
++
++static void notifyKernelHotplug(bool connected)
++{
++    const char* status = connected ? "connected" : "disconnected";
++
++    int fd = open(HOTPLUG_PATH, O_WRONLY);
++    if (fd < 0)
++    {
++        lg2::error("HOTPLUG: open {PATH} failed: {ERR}",
++                   "PATH", HOTPLUG_PATH, "ERR", strerror(errno));
++        return;
++    }
++
++    char buf[64];
++    int len = snprintf(buf, sizeof(buf), "[HOTPLUG DETECTED]=%s\n", status);
++    ssize_t written = write(fd, buf, static_cast<size_t>(len));
++    if (written < 0)
++        lg2::error("HOTPLUG: write failed: {ERR}", "ERR", strerror(errno));
++    else
++        lg2::info("HOTPLUG: notified → {STATUS}", "STATUS", status);
++
++    close(fd);
++}
++
++void Manager::updateEdid(uint32_t w, uint32_t h)
++{
++    if (w == 0 || h == 0)
++    {
++        lg2::debug("EDID: zero resolution ({W}x{H}), skipping", "W", w, "H", h);
++        return;
++    }
++
++    if (w == lastEdidWidth && h == lastEdidHeight)
++    {
++        lg2::debug("EDID: unchanged ({W}x{H}), skipping", "W", w, "H", h);
++        return;
++    }
++
++    lg2::info("EDID: resolution changed {OW}x{OH} → {W}x{H}",
++              "OW", lastEdidWidth, "OH", lastEdidHeight,
++              "W", w, "H", h);
++
++    Edid edid(w, h);
++    if (!edid.save(Edid::defaultPath))
++    {
++        lg2::error("EDID: save failed, hotplug NOT triggered");
++        return;
++    }
++
++    lastEdidWidth  = w;
++    lastEdidHeight = h;
++
++    lg2::info("EDID: triggering hotplug cycle");
++    notifyKernelHotplug(false);
++    std::this_thread::sleep_for(std::chrono::milliseconds(200));
++    notifyKernelHotplug(true);
++}
++
+ Manager::Manager(const Args& args) :
+     continueExecuting(true), serverDone(false), videoDone(true),
+-    input(args.getKeyboardPath(), args.getPointerPath(), args.getUdcName()),
++    input(args.getKeyboardPath(), args.getPointerPath(),
++          args.getRelPointerPath(), args.getUdcName(),
++          args.getNoUdcManage()),
+     video(args.getVideoPath(), input, args.getFrameRate(),
+           args.getSubsampling()),
+     server(args, input, video)
+-{}
++{
++    input.resolutionCallback = [this](uint32_t w, uint32_t h)
++    {
++        this->updateEdid(w, h);
++    };
++}
+ 
+ void Manager::run()
+ {
+diff --git a/ikvm_manager.hpp b/ikvm_manager.hpp
+index f5f512d..cc7bf4d 100644
+--- a/ikvm_manager.hpp
++++ b/ikvm_manager.hpp
+@@ -6,6 +6,7 @@
+ #include "ikvm_video.hpp"
+ 
+ #include <condition_variable>
++#include <cstdint>
+ #include <mutex>
+ 
+ namespace ikvm
+@@ -50,6 +51,17 @@ class Manager
+     /* @brief Blocks until video operations are complete */
+     void waitVideo();
+ 
++    /*
++     * @brief Generate and save NXP EDID when client resolution changes.
++     *        Called via input.resolutionCallback from cutTextHandler when
++     *        browser sends "RESOLUTION:WxH" over the RFB WebSocket.
++     *        Saves to /etc/kvm/remote_edid and triggers hotplug cycle.
++     *
++     * @param[in] w - Client display width  in pixels
++     * @param[in] h - Client display height in pixels
++     */
++    void updateEdid(uint32_t w, uint32_t h);
++
+     /*
+      * @brief Boolean to indicate whether the application should continue
+      *        running
+@@ -69,6 +81,10 @@ class Manager
+     std::condition_variable sync;
+     /* @brief Mutex for waiting on condition variable safely */
+     std::mutex lock;
++
++    /* @brief Last resolution for which EDID was written (change guard) */
++    uint32_t lastEdidWidth{0};
++    uint32_t lastEdidHeight{0};
+ };
+ 
+-} // namespace ikvm
++} // namespace ikvm
+\ No newline at end of file
+diff --git a/ikvm_server.cpp b/ikvm_server.cpp
+index 9a35d44..22379d4 100644
+--- a/ikvm_server.cpp
++++ b/ikvm_server.cpp
+@@ -58,6 +58,7 @@ Server::Server(const Args& args, Input& i, Video& v) :
+ 
+     server->kbdAddEvent = Input::keyEvent;
+     server->ptrAddEvent = Input::pointerEvent;
++    server->setXCutText = Input::cutTextHandler;
+ 
+     processTime = (1000000 / video.getFrameRate()) - 100;
+ 
+diff --git a/meson.build b/meson.build
+index 445ca6d..1b405a1 100644
+--- a/meson.build
++++ b/meson.build
+@@ -17,6 +17,7 @@ executable(
+     'obmc-ikvm',
+     [
+         'ikvm_args.cpp',
++        'ikvm_edid.cpp',
+         'ikvm_input.cpp',
+         'ikvm_manager.cpp',
+         'ikvm_server.cpp',
+-- 
+2.34.1
+
