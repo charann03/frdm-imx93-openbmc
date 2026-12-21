@@ -1,0 +1,58 @@
+From 9fedb728213e12116d197a15d959c3e15935e4e3 Mon Sep 17 00:00:00 2001
+From: charann03 <ngp.charann@gmail.com>
+Date: Sat, 19 Dec 2026 15:59:51 +0530
+Subject: [PATCH] arm64: dts: imx93: Add NVIDIA LSTP I2C sensors
+Upstream-Status: Pending
+Add LSTP MCU I2C channel descriptions and LM75 sensor nodes for the FRDM-i.MX93 BMC.
+
+Signed-off-by: charann03 <ngp.charann@gmail.com>
+---
+ .../dts/freescale/imx93-11x11-frdm-bmc.dts    | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx93-11x11-frdm-bmc.dts b/arch/arm64/boot/dts/freescale/imx93-11x11-frdm-bmc.dts
+index f269901b54ab..70f215b46403 100644
+--- a/arch/arm64/boot/dts/freescale/imx93-11x11-frdm-bmc.dts
++++ b/arch/arm64/boot/dts/freescale/imx93-11x11-frdm-bmc.dts
+@@ -133,3 +133,41 @@ p3t2030@72 {
+ 		reg = <0x72>;
+ 	};
+ };
++&usbotg2 {
++	lstp-mcu@1 {
++		compatible = "usb0955,cf11";
++		reg = <1>;
++		#address-cells = <2>;
++		#size-cells = <0>;
++
++		interface@2 {
++			reg = <2 1>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			channel@2 {
++				compatible = "nvidia,lstp-i2c";
++				reg = <2>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				temp-sensor@48 {
++					compatible = "national,lm75";
++					reg = <0x48>;
++				};
++			};
++
++			channel@7 {
++				compatible = "nvidia,lstp-i2c";
++				reg = <7>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				temp-sensor@49 {
++					compatible = "national,lm75";
++					reg = <0x49>;
++				};
++			};
++		};
++	};
++};
