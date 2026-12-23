@@ -1,0 +1,47 @@
+From 2ddfc032126694959db7c2bf0241c90a533c37ad Mon Sep 17 00:00:00 2001
+From: charann03 <ngp.charann@gmail.com>
+Date: Mon, 21 Dec 2026 17:06:47 +0530
+Subject: [PATCH] Add LSTP I2C diagnostic logging
+Upstream-Status: Pending
+---
+ lstp-i2c.c  | 9 +++++++++
+ lstp-main.c | 3 +++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/lstp-i2c.c b/lstp-i2c.c
+index 97c0549..44c047a 100644
+--- a/lstp-i2c.c
++++ b/lstp-i2c.c
+@@ -720,9 +720,18 @@ static void lstp_i2c_configure_retry_policy(struct i2c_adapter *adap,
+ 			dev_warn(&adap->dev, "Ignoring retries value %u; maximum is %u\n",
+ 				 configured_retries, U8_MAX);
+ 	}
++	
+ 
+ 	adap->retries = retries;
+ 	adap->timeout = msecs_to_jiffies((retries + 1) * LSTP_USB_RESPONSE_TIMEOUT_MS);
++	dev_info(&adap->dev,
++         "LSTP DIAG: config_len=%zu, bus_arbitration_retries=%u, host_retries=%u, timeout_ms=%u\n",
++         config_len,
++         config_len >= offsetofend(struct lstp_i2c_config,
++                                   bus_arbitration_retries) ?
++                 cfg->bus_arbitration_retries : 0,
++         retries,
++         jiffies_to_msecs(adap->timeout));
+ }
+ 
+ /**
+diff --git a/lstp-main.c b/lstp-main.c
+index 3cbd169..2a7b061 100644
+--- a/lstp-main.c
++++ b/lstp-main.c
+@@ -271,6 +271,9 @@ static int lstp_validate_resp(struct lstp_usb *dev, struct lstp_packet *rx_pkt,
+ 	/* Validate LSTP status */
+ 	ret = lstp_status_to_errno(GET_BIT_0_6(rx_hdr->status));
+ 	if (ret) {
++	dev_info(&dev->intf->dev,
++         "LSTP DIAG: channel=%u, raw_status=%u, errno=%d\n",
++         ch_id, GET_BIT_0_6(rx_hdr->status), ret);
+ 		if (lstp_status)
+ 			*lstp_status = GET_BIT_0_6(rx_hdr->status);
+ 		dev_dbg(&dev->intf->dev, "%s: ch_%u: LSTP error status %d (errno=%d)\n", __func__,

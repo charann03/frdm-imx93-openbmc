@@ -1,0 +1,13 @@
+[Unit]
+Description=Load LSTP Kernel Driver After System Boot
+Wants=systemd-udev-settle.service
+After=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 10
+ExecStart=/sbin/modprobe lstp
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
